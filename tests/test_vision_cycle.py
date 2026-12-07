@@ -83,8 +83,7 @@ class VisionCycleTests(unittest.TestCase):
         v = plc.values
         self.assertEqual(v["ccd_trigger"], 0)
         self.assertEqual(v["vision_result_pose_count"], 2)
-        self.assertEqual((v["vision_result_pose_0_x"], v["vision_result_pose_0_y"]), (100, 51))
-        self.assertEqual((v["vision_result_pose_1_x"], v["vision_result_pose_1_y"]), (200, -51))
+        self.assertEqual(v["vision_result_pose"], [(100, 51), (200, -51)])
         self.assertEqual(v["vision_result_error_code"], 0)
         self.assertEqual(plc.writes[-1], ("vision_result_valid", True))
         self.assertIsNone(cycle.poll_once())  # trigger is 0 now: no second shot
@@ -102,12 +101,11 @@ class VisionCycleTests(unittest.TestCase):
 
     def test_one_hole_clears_second_pose(self):
         plc = FakePlc(trigger=1)
-        plc.values.update(vision_result_pose_1_x=99, vision_result_pose_1_y=99)
+        plc.values.update(vision_result_pose=[(99, 99), (99, 99)])
         VisionCycle(plc, StubProvider([(10.0, 20.0)])).poll_once()
         v = plc.values
         self.assertEqual(v["vision_result_pose_count"], 1)
-        self.assertEqual((v["vision_result_pose_0_x"], v["vision_result_pose_0_y"]), (10, 20))
-        self.assertEqual((v["vision_result_pose_1_x"], v["vision_result_pose_1_y"]), (0, 0))
+        self.assertEqual(v["vision_result_pose"], [(10, 20), (0, 0)])
 
     def test_trigger_waits_until_plc_running(self):
         for status in (EquipmentStatus.HOMING, EquipmentStatus.STOPPED, EquipmentStatus.ERROR):
@@ -164,7 +162,7 @@ class VisionCycleTests(unittest.TestCase):
     def test_failed_commit_is_retried(self):
         plc = FakePlc(trigger=1)
         cycle = VisionCycle(plc, StubProvider([(5.0, 6.0)]))
-        plc.fail_on_key = "vision_result_pose_0_x"
+        plc.fail_on_key = "vision_result_pose"
         with self.assertRaises(ConnectionError):
             cycle.poll_once()
         self.assertIsNotNone(cycle.pending)
@@ -172,7 +170,7 @@ class VisionCycleTests(unittest.TestCase):
         self.assertIsNone(cycle.poll_once())  # pending result written, no new trigger
         self.assertIsNone(cycle.pending)
         self.assertTrue(plc.values["vision_result_valid"])
-        self.assertEqual(plc.values["vision_result_pose_0_x"], 5)
+        self.assertEqual(plc.values["vision_result_pose"], [(5, 6), (0, 0)])
 
     def test_startup_reports_homing_then_running(self):
         plc = FakePlc()
@@ -188,12 +186,13 @@ class VisionCycleTests(unittest.TestCase):
         plc.connected = False
         plc.values.update(
             vision_result_valid=True, vision_result_pose_count=2,
-            vision_result_pose_0_x=100, vision_result_pose_1_y=50, vision_result_error_code=1,
+            vision_result_pose=[(100, 0), (0, 50)], vision_result_error_code=1,
         )
         cycle = VisionCycle(plc, StubProvider([(1.0, 2.0)]))
         cycle._ensure_ready()
         for key in (k for k in plc.config.nodes if k.startswith("vision_result_")):
-            self.assertEqual(plc.values[key], 0, key)
+            expected = [(0, 0), (0, 0)] if key == "vision_result_pose" else 0
+            self.assertEqual(plc.values[key], expected, key)
         self.assertIs(plc.values["vision_result_valid"], False)
         self.assertEqual(plc.values["ccd_trigger"], 1)
 

@@ -251,3 +251,6 @@ def setup_logging() -> None:
         format="%(asctime)s.%(msecs)03d %(levelname)-7s %(name)s: %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
+    # asyncua logs every endpoint (with full server certificates) at INFO on
+    # each connect; keep only its warnings and errors.
+    logging.getLogger("asyncua").setLevel(logging.WARNING)

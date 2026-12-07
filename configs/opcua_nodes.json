@@ -1,8 +1,8 @@
 {
   "connection": {
     "endpoint": "opc.tcp://192.168.10.1:4840",
-    "username": "",
-    "password": "",
+    "username": "CHUWEI",
+    "password": "53502299",
     "timeout_seconds": 4.0
   },
   "polling": {
@@ -17,9 +17,6 @@
     "vision_result_valid": {"node_id": "ns=6;s=::AsGlobalPV:VisionResult.Valid", "data_type": "Boolean"},
     "vision_result_error_code": {"node_id": "ns=6;s=::AsGlobalPV:VisionResult.ErrorCode", "data_type": "Int16"},
     "vision_result_pose_count": {"node_id": "ns=6;s=::AsGlobalPV:VisionResult.PoseCount", "data_type": "Int16"},
-    "vision_result_pose_0_x": {"node_id": "ns=6;s=::AsGlobalPV:VisionResult.Pose[0].X", "data_type": "Int16"},
-    "vision_result_pose_0_y": {"node_id": "ns=6;s=::AsGlobalPV:VisionResult.Pose[0].Y", "data_type": "Int16"},
-    "vision_result_pose_1_x": {"node_id": "ns=6;s=::AsGlobalPV:VisionResult.Pose[1].X", "data_type": "Int16"},
-    "vision_result_pose_1_y": {"node_id": "ns=6;s=::AsGlobalPV:VisionResult.Pose[1].Y", "data_type": "Int16"}
+    "vision_result_pose": {"node_id": "ns=6;s=::AsGlobalPV:VisionResult.Pose", "data_type": "PoseArray"}
   }
 }

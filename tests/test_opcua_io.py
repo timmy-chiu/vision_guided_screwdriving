@@ -29,12 +29,13 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.node("ccd_trigger").node_id, "ns=6;s=::AsGlobalPV:CCDTrigger")
         self.assertEqual(config.node("vision_result_valid").data_type, "Boolean")
         self.assertEqual(
-            config.node("vision_result_pose_1_y").node_id,
-            "ns=6;s=::AsGlobalPV:VisionResult.Pose[1].Y",
+            config.node("vision_result_pose").node_id,
+            "ns=6;s=::AsGlobalPV:VisionResult.Pose",
         )
+        self.assertEqual(config.node("vision_result_pose").data_type, "PoseArray")
         self.assertNotIn("number", config.nodes)
         self.assertNotIn("vision_result_number", config.nodes)
-        self.assertEqual(len(config.nodes), 11)
+        self.assertEqual(len(config.nodes), 8)
 
     def test_status_codes_match_plc(self):
         self.assertEqual(EquipmentStatus.STOPPED, 0)
@@ -50,9 +51,7 @@ class CommitTests(unittest.TestCase):
         self.assertEqual(client.writes[0], ("vision_result_valid", False))
         self.assertEqual(client.writes[-1], ("vision_result_valid", True))
         values = dict(client.writes[:-1])
-        self.assertEqual(values["vision_result_pose_0_x"], 11)
-        self.assertEqual(values["vision_result_pose_0_y"], -4)
-        self.assertEqual(values["vision_result_pose_1_x"], 0)
+        self.assertEqual(values["vision_result_pose"], [(11, -4), (0, 0)])
         self.assertEqual(values["vision_result_pose_count"], 1)
         self.assertEqual(values["vision_result_error_code"], 0)
 

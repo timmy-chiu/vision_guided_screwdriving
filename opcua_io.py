@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import struct
 import threading
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
@@ -32,6 +33,9 @@ class EquipmentStatus(IntEnum):
 
 MAX_POSES = 2
 INT16_MIN, INT16_MAX = -32768, 32767
+# data_type of a node holding the PLC's OPCUA_Pose_typ[] array (X, Y: INT).
+POSE_ARRAY_TYPE = "PoseArray"
+_POSE_STRUCT = struct.Struct("<hh")
 
 
 @dataclass(frozen=True)
@@ -98,12 +102,13 @@ def load_opcua_config(path: str | Path = OPCUA_CONFIG_PATH) -> OpcUaConfig:
 
 
 class OpcUaClient:
-    """Thin, thread-safe wrapper around python-opcua using config node keys."""
+    """Thin, thread-safe wrapper around asyncua (sync API) using config node keys."""
 
     def __init__(self, config: OpcUaConfig | str | Path = OPCUA_CONFIG_PATH) -> None:
         self.config = load_opcua_config(config) if isinstance(config, (str, Path)) else config
         self._client: Any = None
         self._nodes: dict[str, Any] = {}
+        self._encoding_ids: dict[str, Any] = {}
         self.lock = threading.RLock()
 
     @property
@@ -111,7 +116,9 @@ class OpcUaClient:
         return self._client is not None
 
     def connect(self) -> None:
-        from opcua import Client
+        # asyncua (not the unmaintained python-opcua): the PLC requires
+        # Aes128_Sha256_RsaOaep to encrypt the password, which only asyncua supports.
+        from asyncua.sync import Client
 
         with self.lock:
             if self._client is not None:
@@ -122,9 +129,19 @@ class OpcUaClient:
                 client.set_user(conn.username)
             if conn.password:
                 client.set_password(conn.password)
-            client.connect()
+            try:
+                client.connect()
+            except Exception:
+                # The sync wrapper owns a background event-loop thread; stop it
+                # so each failed reconnect attempt does not leak one.
+                try:
+                    client.disconnect()
+                except Exception:  # noqa: BLE001 - already failing
+                    pass
+                raise
             self._client = client
             self._nodes.clear()
+            self._encoding_ids.clear()
 
     def disconnect(self) -> None:
         with self.lock:
@@ -142,28 +159,55 @@ class OpcUaClient:
 
     def read(self, key: str) -> Any:
         with self.lock:
-            return self._node(key).get_value()
+            value = self._node(key).read_value()
+        if self.config.node(key).data_type == POSE_ARRAY_TYPE:
+            return [_POSE_STRUCT.unpack(item.Body) for item in value]
+        return value
 
     def write(self, key: str, value: Any) -> None:
-        from opcua import ua
+        from asyncua import ua
 
         node_config = self.config.node(key)
-        try:
-            variant_type = getattr(ua.VariantType, node_config.data_type)
-        except AttributeError as exc:
-            raise RuntimeError(
-                f"unsupported OPC UA data_type {node_config.data_type!r} for {key}"
-            ) from exc
-        # B&R servers reject writes carrying StatusCode/timestamps
-        # (BadWriteNotSupported), so send a value-only DataValue.
-        data_value = ua.DataValue(ua.Variant(value, variant_type))
-        data_value.StatusCode = None
-        data_value.SourceTimestamp = None
-        data_value.SourcePicoseconds = None
-        data_value.ServerTimestamp = None
-        data_value.ServerPicoseconds = None
         with self.lock:
-            self._node(key).set_value(data_value)
+            if node_config.data_type == POSE_ARRAY_TYPE:
+                variant = self._pose_array_variant(key, value)
+            else:
+                try:
+                    variant_type = getattr(ua.VariantType, node_config.data_type)
+                except AttributeError as exc:
+                    raise RuntimeError(
+                        f"unsupported OPC UA data_type {node_config.data_type!r} for {key}"
+                    ) from exc
+                variant = ua.Variant(value, variant_type)
+            # B&R servers reject writes carrying StatusCode/timestamps
+            # (BadWriteNotSupported), so send a value-only DataValue.
+            self._node(key).write_value(ua.DataValue(variant, StatusCode=None))
+
+    def _pose_array_variant(self, key: str, poses: Sequence[tuple[int, int]]) -> Any:
+        """Encode (X, Y) pairs as an array of the PLC's Pose struct.
+
+        The PLC exposes VisionResult.Pose only as a whole array (no per-element
+        nodes), so the struct is encoded by hand: X Int16, Y Int16, little-endian.
+        """
+        from asyncua import ua
+
+        if key not in self._encoding_ids:
+            # Look up the struct's "Default Binary" encoding id at runtime: the
+            # numeric id is assigned by the PLC build and may change.
+            data_type = self._client.get_node(self._node(key).read_data_type())
+            for ref in data_type.get_references(refs=ua.ObjectIds.HasEncoding):
+                if ref.BrowseName.Name == "Default Binary":
+                    self._encoding_ids[key] = ua.NodeId(
+                        ref.NodeId.Identifier, ref.NodeId.NamespaceIndex
+                    )
+                    break
+            else:
+                raise RuntimeError(f"{key}: struct has no Default Binary encoding")
+        type_id = self._encoding_ids[key]
+        items = [
+            ua.ExtensionObject(TypeId=type_id, Body=_POSE_STRUCT.pack(x, y)) for x, y in poses
+        ]
+        return ua.Variant(items, ua.VariantType.ExtensionObject)
 
     def _node(self, key: str) -> Any:
         if self._client is None:
@@ -215,10 +259,7 @@ def clear_result(client: OpcUaClient) -> None:
 def _write_result_fields(client: OpcUaClient, slots: list[tuple[int, int]], error_code: int) -> None:
     # Withdraw the previous result so the PLC never reads a half-written one.
     client.write("vision_result_valid", False)
-    padded = slots + [(0, 0)] * (MAX_POSES - len(slots))
-    for index, (x, y) in enumerate(padded):
-        client.write(f"vision_result_pose_{index}_x", x)
-        client.write(f"vision_result_pose_{index}_y", y)
+    client.write("vision_result_pose", slots + [(0, 0)] * (MAX_POSES - len(slots)))
     client.write("vision_result_pose_count", len(slots))
     client.write("vision_result_error_code", int(error_code))
 
