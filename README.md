@@ -39,43 +39,47 @@ except DetectionError as error:
 
 ## PLC OPC UA 通訊
 
-連線資訊與點位表在 `configs/opcua_nodes.json`（`opc.tcp://192.168.1.30:4880`，匿名登入），對應 PLC 的 `Vision::VisionIO.var`／`VisionIO.typ`：
+連線資訊與點位表在 `configs/opcua_nodes.json`（`opc.tcp://192.168.10.1:4840`，匿名登入），對應 PLC 的 `Vision::VisionIO.var`／`VisionIO.typ`：
 
 | 方向 | 點位 | 型別 | 說明 |
 |---|---|---|---|
 | PLC → 電腦 | `Equipment_status` | INT | PLC 設備狀態，見下表 |
-| PLC → 電腦 | `Number` | INT | 拍照觸發編號，每次拍照加一（1～32767） |
+| PLC ⇄ 電腦 | `CCDTrigger` | INT | 拍照觸發：PLC 寫 1，電腦拍完照寫回 0 |
 | 電腦 → PLC | `CCD_Equipment_status` | INT | 視覺設備狀態，見下表 |
 | 電腦 → PLC | `CCD_Heartbeat` | INT | 心跳，每秒 0／1 切換 |
-| 電腦 → PLC | `VisionResult.Valid`／`ErrorCode`／`Number`／`PoseCount` | BOOL／INT | 視覺結果 |
+| 電腦 ⇄ PLC | `VisionResult.Valid` | BOOL | 處理完畢：電腦寫 1，PLC 讀完清 0 |
+| 電腦 → PLC | `VisionResult.ErrorCode`／`PoseCount` | INT | 視覺結果 |
 | 電腦 → PLC | `VisionResult.Pose[0..1].X`／`.Y` | INT | 孔位，單位 mm，四捨五入 |
 
-兩個狀態點位共用代碼：**0 復歸、1 啟動、2 停止、3 異常**。視覺端回報自身狀態：程式連線並初始化時寫 0，就緒後寫 1，正常結束寫 2，相機等硬體異常寫 3；之後一次成功的拍照會恢復為 1。
+兩個狀態點位共用代碼：**0 停止、1 運行、2 復歸、3 異常**。視覺端回報自身狀態：程式連線並初始化時寫 2，就緒後寫 1，正常結束寫 0，相機等硬體異常寫 3；之後一次成功的拍照會恢復為 1。
 
 ```powershell
 python opcua_io.py --list                     # 列出點位，不連線
 python opcua_io.py --read-all                 # 讀取全部點位
-python opcua_io.py --read number
-python opcua_io.py --write ccd_heartbeat 1
+python opcua_io.py --read ccd_trigger
+python opcua_io.py --write ccd_trigger 1      # 手動觸發一次拍照
 ```
 
 ### 觸發流程（`vision_cycle.py`）
 
-1. 程式啟動、第一次連上 PLC 時，將全部 `VisionResult` 點位（`Valid=False`、其餘為 0）及 `Number` 清為 0；斷線重連不會再清。之後以 0 為基準，PLC 第一次計數為 1 即觸發。
-   之後每 50 ms 讀取 `Equipment_status` 與 `Number`。
-2. `Number` 改變且 PLC 為 1（啟動）時觸發一次；其他狀態下的變化只記錄並忽略。
-3. 拍照、計算螺絲孔中心並換算成真實世界座標（mm），依左到右放入 `Pose[0]`、`Pose[1]`：
+1. 程式啟動、第一次連上 PLC 時，將全部 `VisionResult` 點位清為 0（`Valid=False`）；斷線重連不會再清。`CCDTrigger` 不清，程式停機期間 PLC 已發出的觸發，就緒後照常處理。
+   之後每 50 ms 讀取 `CCDTrigger`。
+2. `CCDTrigger=1` 且 PLC 為 1（運行）時觸發；PLC 不是運行時先不處理，`CCDTrigger` 保持 1，等 PLC 進入運行再拍。
+3. 拍照，拍完立刻寫 `CCDTrigger=0`（拍照失敗也會清 0）。
+4. 計算螺絲孔中心並換算成真實世界座標（mm），依左到右放入 `Pose[0]`、`Pose[1]`：
    - 一孔：`PoseCount=1`，座標寫入 `Pose[0]`，`Pose[1]` 清為 0。
    - 兩孔：`PoseCount=2`，依序寫入 `Pose[0]`、`Pose[1]`。
-4. 回寫順序：`Valid=False` → 座標 → `PoseCount` → `ErrorCode` → `Valid` → **最後寫 `VisionResult.Number`**（等於本次觸發的 `Number`），PLC 以此判斷整筆結果已更新。
-5. 連線中斷時每秒重連；寫到一半中斷的結果會在重連後重寫。
+5. 回寫順序：`Valid=False` → 座標 → `PoseCount` → `ErrorCode` → **最後寫 `Valid=True`**，PLC 以此判斷處理完畢，讀完將 `Valid` 清 0。
+6. 連線中斷時每秒重連；寫到一半中斷的結果會在重連後重寫。
 
-| `ErrorCode` | 意義 | `Valid` |
+`Valid` 只代表「處理完畢」，找不到孔也會寫 1；是否成功看 `ErrorCode`（0 才有座標）：
+
+| `ErrorCode` | 意義 | `PoseCount` |
 |---|---|---|
-| 0 | 正常 | True |
-| 1 | 找不到螺絲孔 | False |
-| 2 | 相機等硬體異常（同時 `CCD_Equipment_status=3`） | False |
-| 9 | 其他未預期錯誤（設定錯誤、座標超出 INT 範圍等） | False |
+| 0 | 正常 | 1 或 2 |
+| 1 | 找不到螺絲孔 | 0 |
+| 2 | 相機等硬體異常（同時 `CCD_Equipment_status=3`） | 0 |
+| 9 | 其他未預期錯誤（設定錯誤、座標超出 INT 範圍等） | 0 |
 
 ### 流程測試（不接相機、不跑演算法）
 
@@ -91,12 +95,12 @@ python opcua_io.py --write ccd_heartbeat 1
 }
 ```
 
-- `pose_count`：1 或 2 取前幾個點位回傳；0 模擬找不到孔，回寫 `Valid=False` 及 `error_code`。
+- `pose_count`：1 或 2 取前幾個點位回傳；0 模擬找不到孔，回寫 `PoseCount=0` 及 `error_code`（`Valid` 仍寫 1）。
 - `process_delay_ms`：模擬處理時間。
 - 每次觸發都會重新讀檔，執行中直接改檔即可切換情境，不用重啟。
 
 ```powershell
-python flow_test_runner.py                    # Ctrl+C 結束，結束時寫 CCD_Equipment_status=2
+python flow_test_runner.py                    # Ctrl+C 結束，結束時寫 CCD_Equipment_status=0
 ```
 
 ## 演算法與適用範圍

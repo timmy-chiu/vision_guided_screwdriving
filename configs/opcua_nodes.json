@@ -11,12 +11,11 @@
   },
   "nodes": {
     "equipment_status": {"node_id": "ns=6;s=::AsGlobalPV:Equipment_status", "data_type": "Int16"},
-    "number": {"node_id": "ns=6;s=::AsGlobalPV:Number", "data_type": "Int16"},
+    "ccd_trigger": {"node_id": "ns=6;s=::AsGlobalPV:CCDTrigger", "data_type": "Int16"},
     "ccd_equipment_status": {"node_id": "ns=6;s=::AsGlobalPV:CCD_Equipment_status", "data_type": "Int16"},
     "ccd_heartbeat": {"node_id": "ns=6;s=::AsGlobalPV:CCD_Heartbeat", "data_type": "Int16"},
     "vision_result_valid": {"node_id": "ns=6;s=::AsGlobalPV:VisionResult.Valid", "data_type": "Boolean"},
     "vision_result_error_code": {"node_id": "ns=6;s=::AsGlobalPV:VisionResult.ErrorCode", "data_type": "Int16"},
-    "vision_result_number": {"node_id": "ns=6;s=::AsGlobalPV:VisionResult.Number", "data_type": "Int16"},
     "vision_result_pose_count": {"node_id": "ns=6;s=::AsGlobalPV:VisionResult.PoseCount", "data_type": "Int16"},
     "vision_result_pose_0_x": {"node_id": "ns=6;s=::AsGlobalPV:VisionResult.Pose[0].X", "data_type": "Int16"},
     "vision_result_pose_0_y": {"node_id": "ns=6;s=::AsGlobalPV:VisionResult.Pose[0].Y", "data_type": "Int16"},

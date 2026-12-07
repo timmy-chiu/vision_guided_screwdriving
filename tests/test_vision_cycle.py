@@ -12,13 +12,13 @@ from vision_cycle import ErrorCode, HardwareFailure, VisionCycle, VisionFailure
 class FakePlc:
     """Stands in for OpcUaClient: a dict of node values plus a write log."""
 
-    def __init__(self, status=EquipmentStatus.STARTED, number=1):
+    def __init__(self, status=EquipmentStatus.RUNNING, trigger=0):
         self.config = load_opcua_config()
         self.lock = threading.RLock()
         self.connected = True
-        self.values = {"equipment_status": int(status), "number": number}
+        self.values = {"equipment_status": int(status), "ccd_trigger": trigger}
         self.writes = []
-        self.fail_next_writes = 0
+        self.fail_on_key = None  # next write to this key raises once
 
     def connect(self):
         self.connected = True
@@ -27,171 +27,187 @@ class FakePlc:
         self.connected = False
 
     def read(self, key):
-        return self.values[self.config.node(key) and key]
+        self.config.node(key)
+        return self.values[key]
 
     def write(self, key, value):
         self.config.node(key)
-        if self.fail_next_writes:
-            self.fail_next_writes -= 1
+        if key == self.fail_on_key:
+            self.fail_on_key = None
             raise ConnectionError("simulated OPC UA failure")
         self.values[key] = value
         self.writes.append((key, value))
 
 
 class StubProvider:
-    def __init__(self, *outcomes):
+    """locate() returns (or raises) the given outcomes in order."""
+
+    def __init__(self, *outcomes, capture_error=None, on_locate=None):
         self.outcomes = list(outcomes)
+        self.capture_error = capture_error  # raised by the next capture() only
+        self.on_locate = on_locate
         self.prepared = False
+        self.captures = 0
 
     def prepare(self):
         self.prepared = True
 
-    def locate(self, number):
+    def capture(self):
+        self.captures += 1
+        error, self.capture_error = self.capture_error, None
+        if error is not None:
+            raise error
+        return f"frame{self.captures}"
+
+    def locate(self, frame):
+        if self.on_locate:
+            self.on_locate(frame)
         outcome = self.outcomes.pop(0)
         if isinstance(outcome, Exception):
             raise outcome
         return outcome
 
 
-def make_cycle(plc, *outcomes):
-    cycle = VisionCycle(plc, StubProvider(*outcomes))
-    cycle.poll_once()  # first read only records the PLC Number
-    return cycle
-
-
 class VisionCycleTests(unittest.TestCase):
-    def test_first_read_and_unchanged_number_do_not_trigger(self):
-        plc = FakePlc()
-        cycle = make_cycle(plc)
+    def test_no_trigger_does_nothing(self):
+        plc = FakePlc(trigger=0)
+        cycle = VisionCycle(plc, StubProvider())
         self.assertIsNone(cycle.poll_once())
         self.assertEqual(plc.writes, [])
 
     def test_two_holes(self):
-        plc = FakePlc()
-        cycle = make_cycle(plc, [(100.4, 50.5), (200.0, -50.5)])
-        plc.values["number"] = 2
+        plc = FakePlc(trigger=1)
+        cycle = VisionCycle(plc, StubProvider([(100.4, 50.5), (200.0, -50.5)]))
         result = cycle.poll_once()
-        self.assertTrue(result.valid)
+        self.assertTrue(result.ok)
         v = plc.values
+        self.assertEqual(v["ccd_trigger"], 0)
         self.assertEqual(v["vision_result_pose_count"], 2)
         self.assertEqual((v["vision_result_pose_0_x"], v["vision_result_pose_0_y"]), (100, 51))
         self.assertEqual((v["vision_result_pose_1_x"], v["vision_result_pose_1_y"]), (200, -51))
         self.assertEqual(v["vision_result_error_code"], 0)
-        self.assertTrue(v["vision_result_valid"])
-        self.assertEqual(plc.writes[-1], ("vision_result_number", 2))
+        self.assertEqual(plc.writes[-1], ("vision_result_valid", True))
+        self.assertIsNone(cycle.poll_once())  # trigger is 0 now: no second shot
+
+    def test_trigger_cleared_after_capture_before_locate(self):
+        plc = FakePlc(trigger=1)
+        seen = []
+        provider = StubProvider(
+            [(1.0, 2.0)], on_locate=lambda frame: seen.append(plc.values["ccd_trigger"])
+        )
+        VisionCycle(plc, provider).poll_once()
+        self.assertEqual(provider.captures, 1)
+        self.assertEqual(seen, [0])
+        self.assertEqual(plc.writes[0], ("ccd_trigger", 0))
 
     def test_one_hole_clears_second_pose(self):
-        plc = FakePlc()
+        plc = FakePlc(trigger=1)
         plc.values.update(vision_result_pose_1_x=99, vision_result_pose_1_y=99)
-        cycle = make_cycle(plc, [(10.0, 20.0)])
-        plc.values["number"] = 2
-        cycle.poll_once()
+        VisionCycle(plc, StubProvider([(10.0, 20.0)])).poll_once()
         v = plc.values
         self.assertEqual(v["vision_result_pose_count"], 1)
         self.assertEqual((v["vision_result_pose_0_x"], v["vision_result_pose_0_y"]), (10, 20))
         self.assertEqual((v["vision_result_pose_1_x"], v["vision_result_pose_1_y"]), (0, 0))
 
-    def test_ignored_unless_plc_started(self):
+    def test_trigger_waits_until_plc_running(self):
         for status in (EquipmentStatus.HOMING, EquipmentStatus.STOPPED, EquipmentStatus.ERROR):
             with self.subTest(status=status.name):
-                plc = FakePlc(status=status)
-                cycle = make_cycle(plc, [(1.0, 1.0)])
-                plc.values["number"] = 2
+                plc = FakePlc(status=status, trigger=1)
+                provider = StubProvider([(1.0, 1.0)])
+                cycle = VisionCycle(plc, provider)
                 self.assertIsNone(cycle.poll_once())
                 self.assertEqual(plc.writes, [])
+                self.assertEqual(provider.captures, 0)
+                self.assertEqual(plc.values["ccd_trigger"], 1)
+                plc.values["equipment_status"] = int(EquipmentStatus.RUNNING)
+                self.assertTrue(cycle.poll_once().ok)
 
-    def test_number_wraps_around(self):
-        plc = FakePlc(number=32767)
-        cycle = make_cycle(plc, [(1.0, 1.0)])
-        plc.values["number"] = 1
-        self.assertTrue(cycle.poll_once().valid)
-        self.assertEqual(plc.values["vision_result_number"], 1)
-
-    def test_not_found(self):
-        plc = FakePlc()
-        cycle = make_cycle(plc, VisionFailure("no holes"))
-        plc.values["number"] = 2
-        cycle.poll_once()
+    def test_not_found_still_reports_done(self):
+        plc = FakePlc(trigger=1)
+        VisionCycle(plc, StubProvider(VisionFailure("no holes"))).poll_once()
         v = plc.values
-        self.assertFalse(v["vision_result_valid"])
+        self.assertTrue(v["vision_result_valid"])
         self.assertEqual(v["vision_result_pose_count"], 0)
         self.assertEqual(v["vision_result_error_code"], ErrorCode.NOT_FOUND)
-        self.assertEqual(v["vision_result_number"], 2)
+        self.assertEqual(v["ccd_trigger"], 0)
 
     def test_bad_provider_output_is_internal_error(self):
         for outcome in ([], [(0, 0)] * 3, [(40000.0, 0.0)], RuntimeError("boom")):
             with self.subTest(outcome=outcome):
-                plc = FakePlc()
-                cycle = make_cycle(plc, outcome)
-                plc.values["number"] = 2
+                plc = FakePlc(trigger=1)
+                cycle = VisionCycle(plc, StubProvider(outcome))
                 with self.assertLogs("vision_cycle", "WARNING"):
                     cycle.poll_once()
-                self.assertFalse(plc.values["vision_result_valid"])
+                self.assertTrue(plc.values["vision_result_valid"])
                 self.assertEqual(plc.values["vision_result_error_code"], ErrorCode.INTERNAL)
 
-    def test_hardware_failure_sets_ccd_error_then_recovers(self):
-        plc = FakePlc()
-        cycle = make_cycle(plc, HardwareFailure("camera lost"), [(1.0, 2.0)])
-        plc.values["number"] = 2
+    def test_capture_hardware_failure_sets_ccd_error_then_recovers(self):
+        plc = FakePlc(trigger=1)
+        provider = StubProvider([(1.0, 2.0)], capture_error=HardwareFailure("camera lost"))
+        cycle = VisionCycle(plc, provider)
         cycle.poll_once()
+        self.assertEqual(plc.values["ccd_trigger"], 0)
         self.assertEqual(plc.values["ccd_equipment_status"], EquipmentStatus.ERROR)
         self.assertEqual(plc.values["vision_result_error_code"], ErrorCode.HARDWARE)
-        plc.values["number"] = 3
-        cycle.poll_once()
-        self.assertEqual(plc.values["ccd_equipment_status"], EquipmentStatus.STARTED)
         self.assertTrue(plc.values["vision_result_valid"])
 
+        plc.values.update(vision_result_valid=False, ccd_trigger=1)  # PLC: read, clear, retrigger
+        self.assertTrue(cycle.poll_once().ok)
+        self.assertEqual(plc.values["ccd_equipment_status"], EquipmentStatus.RUNNING)
+
+    def test_locate_hardware_failure_sets_ccd_error(self):
+        plc = FakePlc(trigger=1)
+        VisionCycle(plc, StubProvider(HardwareFailure("light off"))).poll_once()
+        self.assertEqual(plc.values["ccd_equipment_status"], EquipmentStatus.ERROR)
+        self.assertEqual(plc.values["vision_result_error_code"], ErrorCode.HARDWARE)
+
     def test_failed_commit_is_retried(self):
-        plc = FakePlc()
-        cycle = make_cycle(plc, [(5.0, 6.0)])
-        cycle.ccd_status = EquipmentStatus.STARTED
-        plc.values["number"] = 2
-        plc.fail_next_writes = 1
+        plc = FakePlc(trigger=1)
+        cycle = VisionCycle(plc, StubProvider([(5.0, 6.0)]))
+        plc.fail_on_key = "vision_result_pose_0_x"
         with self.assertRaises(ConnectionError):
             cycle.poll_once()
         self.assertIsNotNone(cycle.pending)
+        self.assertEqual(plc.values["ccd_trigger"], 0)
         self.assertIsNone(cycle.poll_once())  # pending result written, no new trigger
         self.assertIsNone(cycle.pending)
-        self.assertEqual(plc.values["vision_result_number"], 2)
+        self.assertTrue(plc.values["vision_result_valid"])
         self.assertEqual(plc.values["vision_result_pose_0_x"], 5)
 
-    def test_startup_reports_homing_then_started(self):
+    def test_startup_reports_homing_then_running(self):
         plc = FakePlc()
         plc.connected = False
         cycle = VisionCycle(plc, StubProvider())
         cycle._ensure_ready()
         statuses = [v for k, v in plc.writes if k == "ccd_equipment_status"]
-        self.assertEqual(statuses, [EquipmentStatus.HOMING, EquipmentStatus.STARTED])
+        self.assertEqual(statuses, [EquipmentStatus.HOMING, EquipmentStatus.RUNNING])
         self.assertTrue(cycle.provider.prepared)
 
-    def test_startup_clears_vision_result_and_number(self):
-        plc = FakePlc(number=15)
+    def test_startup_clears_vision_result_but_keeps_trigger(self):
+        plc = FakePlc(trigger=1)
         plc.connected = False
         plc.values.update(
-            vision_result_valid=True, vision_result_number=14, vision_result_pose_count=2,
+            vision_result_valid=True, vision_result_pose_count=2,
             vision_result_pose_0_x=100, vision_result_pose_1_y=50, vision_result_error_code=1,
         )
         cycle = VisionCycle(plc, StubProvider([(1.0, 2.0)]))
         cycle._ensure_ready()
-        vision_keys = [k for k in plc.config.nodes if k.startswith("vision_result_")]
-        for key in vision_keys + ["number"]:
+        for key in (k for k in plc.config.nodes if k.startswith("vision_result_")):
             self.assertEqual(plc.values[key], 0, key)
         self.assertIs(plc.values["vision_result_valid"], False)
-        self.assertEqual(cycle.last_number, 0)
+        self.assertEqual(plc.values["ccd_trigger"], 1)
 
-        self.assertIsNone(cycle.poll_once())  # still 0: no trigger
-        plc.values["number"] = 1              # PLC's first count triggers at once
-        self.assertTrue(cycle.poll_once().valid)
-        self.assertEqual(plc.values["vision_result_number"], 1)
+        self.assertTrue(cycle.poll_once().ok)  # pending trigger served
+        self.assertEqual(plc.values["ccd_trigger"], 0)
 
     def test_clear_only_once(self):
         plc = FakePlc()
         cycle = VisionCycle(plc, StubProvider())
         cycle._ensure_ready()
         plc.disconnect()
-        plc.values["number"] = 9
-        cycle._ensure_ready()  # reconnect must not wipe a live Number
-        self.assertEqual(plc.values["number"], 9)
+        plc.values["vision_result_valid"] = True
+        cycle._ensure_ready()  # reconnect must not wipe a result the PLC has not read
+        self.assertTrue(plc.values["vision_result_valid"])
 
     def test_run_reports_stopped_on_exit(self):
         plc = FakePlc()
@@ -210,6 +226,11 @@ class FlowTestConfigTests(unittest.TestCase):
         path.write_text(json.dumps(data), encoding="utf-8")
         return path
 
+    @staticmethod
+    def shoot(path):
+        provider = FixedPoseProvider(path)
+        return provider.locate(provider.capture())
+
     def test_default_config(self):
         config = load_test_config()
         self.assertTrue(config.opcua_config.is_file())
@@ -218,12 +239,12 @@ class FlowTestConfigTests(unittest.TestCase):
     def test_pose_count_selects_poses(self):
         poses = [{"x": 1, "y": 2}, {"x": 3, "y": 4}]
         path = self.write_config({"pose_count": 1, "poses": poses, "process_delay_ms": 0})
-        self.assertEqual(FixedPoseProvider(path).locate(1), [(1.0, 2.0)])
+        self.assertEqual(self.shoot(path), [(1.0, 2.0)])
 
     def test_pose_count_zero_simulates_failure(self):
         path = self.write_config({"pose_count": 0, "poses": [], "error_code": 1})
         with self.assertRaises(VisionFailure) as ctx:
-            FixedPoseProvider(path).locate(1)
+            self.shoot(path)
         self.assertEqual(ctx.exception.error_code, 1)
 
     def test_invalid_config(self):
@@ -236,7 +257,7 @@ class FlowTestConfigTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     load_test_config(self.write_config(data))
                 with self.assertRaises(VisionFailure) as ctx:
-                    FixedPoseProvider(self.write_config(data)).locate(1)
+                    FixedPoseProvider(self.write_config(data)).capture()
                 self.assertEqual(ctx.exception.error_code, ErrorCode.INTERNAL)
 
 

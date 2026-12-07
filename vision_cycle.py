@@ -1,4 +1,10 @@
-"""PLC trigger loop: a change of PLC Number -> locate holes -> write VisionResult.
+"""PLC trigger loop: CCDTrigger=1 -> capture -> CCDTrigger=0 -> locate -> VisionResult.
+
+Handshake with the PLC:
+  1. PLC sets CCDTrigger=1 (only acted on while Equipment_status is RUNNING).
+  2. PC takes the picture, then writes CCDTrigger=0.
+  3. PC locates the holes, writes VisionResult and sets Valid=True last.
+  4. PLC reads the result and clears Valid to 0.
 
 The loop does not know how holes are located. It asks a PoseProvider, so the
 fixed-pose test runner and the real camera + detector share the same flow.
@@ -11,9 +17,17 @@ import threading
 import time
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Protocol, Sequence
+from typing import Any, Protocol, Sequence
 
-from opcua_io import MAX_POSES, EquipmentStatus, Heartbeat, OpcUaClient, commit_result, to_plc_int
+from opcua_io import (
+    MAX_POSES,
+    EquipmentStatus,
+    Heartbeat,
+    OpcUaClient,
+    clear_result,
+    commit_result,
+    to_plc_int,
+)
 
 LOGGER = logging.getLogger("vision_cycle")
 
@@ -28,7 +42,7 @@ class ErrorCode(IntEnum):
 
 
 class VisionFailure(Exception):
-    """No usable result for this trigger; CCD status stays STARTED."""
+    """No usable result for this trigger; CCD status stays RUNNING."""
 
     def __init__(self, message: str, error_code: int = ErrorCode.NOT_FOUND) -> None:
         super().__init__(message)
@@ -44,18 +58,23 @@ class HardwareFailure(VisionFailure):
 
 class PoseProvider(Protocol):
     def prepare(self) -> None:
-        """Open hardware once before reporting STARTED. Raise HardwareFailure on fault."""
+        """Open hardware once before reporting RUNNING. Raise HardwareFailure on fault."""
 
-    def locate(self, number: int) -> Sequence[tuple[float, float]]:
+    def capture(self) -> Any:
+        """Take one picture; the result is passed to locate() unchanged."""
+
+    def locate(self, frame: Any) -> Sequence[tuple[float, float]]:
         """Return 1..2 hole positions (X, Y) in mm, left to right."""
 
 
 @dataclass(frozen=True)
 class CycleResult:
-    number: int
-    valid: bool
     poses_mm: tuple[tuple[float, float], ...] = ()
     error_code: int = ErrorCode.OK
+
+    @property
+    def ok(self) -> bool:
+        return self.error_code == ErrorCode.OK
 
 
 class VisionCycle:
@@ -69,42 +88,55 @@ class VisionCycle:
         self.client = client
         self.provider = provider
         self.heartbeat = Heartbeat(client, heartbeat_interval_seconds)
-        self.last_number: int | None = None
+        self.cycle_count = 0
         self.pending: CycleResult | None = None
         self.ccd_status: EquipmentStatus | None = None
         self.prepared = False
         self.cleared = False
+        self._trigger_held = False  # trigger seen while PLC not RUNNING (log once)
 
     # ---- one step, used by run() and by the unit tests -------------------
     def poll_once(self) -> CycleResult | None:
-        """Read the PLC once; on a new Number while PLC is STARTED, process and commit."""
+        """Read the PLC once; on CCDTrigger=1 while PLC is RUNNING, process and commit."""
         if self.pending is not None:
             self._commit(self.pending)
 
+        if int(self.client.read("ccd_trigger")) != 1:
+            self._trigger_held = False
+            return None
         plc_status = int(self.client.read("equipment_status"))
-        number = int(self.client.read("number"))
-        if self.last_number is None:
-            self.last_number = number
-            LOGGER.info("initial PLC Number=%s, waiting for change", number)
+        if plc_status != EquipmentStatus.RUNNING:
+            if not self._trigger_held:
+                LOGGER.info("CCDTrigger=1 but PLC status=%s, waiting for RUNNING", plc_status)
+                self._trigger_held = True
             return None
-        if number == self.last_number:
-            return None
-        self.last_number = number
-        if plc_status != EquipmentStatus.STARTED:
-            LOGGER.info("Number changed to %s but PLC status=%s, ignored", number, plc_status)
-            return None
+        self._trigger_held = False
 
-        result, status = self._process(number)
+        self.cycle_count += 1
+        started = time.perf_counter()
+        frame, failure = self._capture()
+        self.client.write("ccd_trigger", 0)  # picture taken
+        result, status = failure or self._locate(frame)
+        LOGGER.info(
+            "cycle %s: poses=%s ErrorCode=%s (%.0f ms)",
+            self.cycle_count, list(result.poses_mm), result.error_code,
+            (time.perf_counter() - started) * 1000,
+        )
         self.pending = result
         self._set_status(status)
         self._commit(result)
         return result
 
-    def _process(self, number: int) -> tuple[CycleResult, EquipmentStatus]:
-        """Locate holes; returns the result and the CCD status it implies. No PLC I/O."""
-        started = time.perf_counter()
+    def _capture(self) -> tuple[Any, tuple[CycleResult, EquipmentStatus] | None]:
         try:
-            poses = tuple((float(x), float(y)) for x, y in self.provider.locate(number))
+            return self.provider.capture(), None
+        except Exception as exc:  # noqa: BLE001 - reported to the PLC as a result
+            return None, self._failure(exc)
+
+    def _locate(self, frame: Any) -> tuple[CycleResult, EquipmentStatus]:
+        """Locate holes; returns the result and the CCD status it implies. No PLC I/O."""
+        try:
+            poses = tuple((float(x), float(y)) for x, y in self.provider.locate(frame))
             if not 1 <= len(poses) <= MAX_POSES:
                 raise VisionFailure(
                     f"provider returned {len(poses)} poses, expected 1..{MAX_POSES}",
@@ -115,32 +147,26 @@ class VisionCycle:
                     to_plc_int(x), to_plc_int(y)
                 except ValueError as exc:
                     raise VisionFailure(str(exc), ErrorCode.INTERNAL) from exc
-        except HardwareFailure as exc:
-            LOGGER.error("Number=%s hardware failure: %s", number, exc)
-            return CycleResult(number, False, error_code=exc.error_code), EquipmentStatus.ERROR
-        except VisionFailure as exc:
-            LOGGER.warning("Number=%s no result (code %s): %s", number, exc.error_code, exc)
-            return CycleResult(number, False, error_code=exc.error_code), EquipmentStatus.STARTED
-        except Exception:  # noqa: BLE001 - one bad cycle must not stop the line
-            LOGGER.exception("Number=%s unexpected error", number)
-            return CycleResult(number, False, error_code=ErrorCode.INTERNAL), EquipmentStatus.STARTED
+        except Exception as exc:  # noqa: BLE001 - one bad cycle must not stop the line
+            return self._failure(exc)
+        return CycleResult(poses), EquipmentStatus.RUNNING
 
-        elapsed_ms = (time.perf_counter() - started) * 1000
-        LOGGER.info("Number=%s poses=%s (%.0f ms)", number, list(poses), elapsed_ms)
-        return CycleResult(number, True, poses), EquipmentStatus.STARTED
+    def _failure(self, exc: Exception) -> tuple[CycleResult, EquipmentStatus]:
+        if isinstance(exc, HardwareFailure):
+            LOGGER.error("cycle %s hardware failure: %s", self.cycle_count, exc)
+            return CycleResult(error_code=exc.error_code), EquipmentStatus.ERROR
+        if isinstance(exc, VisionFailure):
+            LOGGER.warning("cycle %s no result (code %s): %s", self.cycle_count, exc.error_code, exc)
+            return CycleResult(error_code=exc.error_code), EquipmentStatus.RUNNING
+        LOGGER.error("cycle %s unexpected error", self.cycle_count, exc_info=exc)
+        return CycleResult(error_code=ErrorCode.INTERNAL), EquipmentStatus.RUNNING
 
     def _commit(self, result: CycleResult) -> None:
-        commit_result(
-            self.client,
-            number=result.number,
-            valid=result.valid,
-            poses_mm=result.poses_mm,
-            error_code=result.error_code,
-        )
+        commit_result(self.client, poses_mm=result.poses_mm, error_code=result.error_code)
         self.pending = None
         LOGGER.info(
-            "committed Number=%s valid=%s PoseCount=%s ErrorCode=%s",
-            result.number, result.valid, len(result.poses_mm), result.error_code,
+            "committed Valid=True PoseCount=%s ErrorCode=%s",
+            len(result.poses_mm), result.error_code,
         )
 
     def _set_status(self, status: EquipmentStatus, *, force: bool = False) -> None:
@@ -170,20 +196,18 @@ class VisionCycle:
                 self._set_status(EquipmentStatus.ERROR)
                 raise
             self.prepared = True
-            self._set_status(EquipmentStatus.STARTED)
+            self._set_status(EquipmentStatus.RUNNING)
 
     def clear_points(self) -> None:
-        """Startup reset: zero every VisionResult point and PLC Number.
+        """Startup reset: zero every VisionResult point, Valid=False.
 
-        Number 0 becomes the baseline, so the PLC's next count (1) triggers.
+        CCDTrigger is left alone: a trigger the PLC raised while this program
+        was down is still served once the PLC is RUNNING.
         """
-        with self.client.lock:
-            commit_result(self.client, number=0, valid=False)
-            self.client.write("number", 0)
-        self.last_number = 0
+        clear_result(self.client)
         self.pending = None
         self.cleared = True
-        LOGGER.info("cleared VisionResult and Number to 0")
+        LOGGER.info("cleared VisionResult to 0")
 
     def run(self, stop_event: threading.Event | None = None) -> None:
         stop = stop_event or threading.Event()

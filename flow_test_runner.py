@@ -65,15 +65,18 @@ class FixedPoseProvider:
     def prepare(self) -> None:
         load_test_config(self.config_path)  # fail early on a broken config
 
-    def locate(self, number: int) -> list[tuple[float, float]]:
+    def capture(self) -> FlowTestConfig:
+        """Stands in for the camera: snapshot the test config for this trigger."""
         try:
-            config = load_test_config(self.config_path)
+            return load_test_config(self.config_path)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise VisionFailure(f"test config error: {exc}", ErrorCode.INTERNAL) from exc
-        time.sleep(config.process_delay_ms / 1000)
-        if config.pose_count == 0:
-            raise VisionFailure("simulated: no holes found", config.error_code)
-        return list(config.poses[: config.pose_count])
+
+    def locate(self, frame: FlowTestConfig) -> list[tuple[float, float]]:
+        time.sleep(frame.process_delay_ms / 1000)
+        if frame.pose_count == 0:
+            raise VisionFailure("simulated: no holes found", frame.error_code)
+        return list(frame.poses[: frame.pose_count])
 
 
 def main() -> int:

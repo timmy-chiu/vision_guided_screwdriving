@@ -1,7 +1,8 @@
 """OPC UA communication with the PLC (Vision::VisionIO points).
 
-PLC -> PC: Equipment_status, Number (photo trigger, 1..32767).
-PC -> PLC: CCD_Equipment_status, CCD_Heartbeat, VisionResult.
+PLC -> PC: Equipment_status, CCDTrigger (PLC sets 1 to take a photo; PC clears to 0).
+PC -> PLC: CCD_Equipment_status, CCD_Heartbeat, VisionResult
+           (PC sets Valid=True when done; PLC clears it after reading).
 """
 
 from __future__ import annotations
@@ -23,9 +24,9 @@ LOGGER = logging.getLogger("opcua_io")
 class EquipmentStatus(IntEnum):
     """Shared by Equipment_status (PLC) and CCD_Equipment_status (vision PC)."""
 
-    HOMING = 0   # 復歸
-    STARTED = 1  # 啟動
-    STOPPED = 2  # 停止
+    STOPPED = 0  # 停止
+    RUNNING = 1  # 運行
+    HOMING = 2   # 復歸
     ERROR = 3    # 異常
 
 
@@ -184,33 +185,42 @@ def to_plc_int(value: float) -> int:
 def commit_result(
     client: OpcUaClient,
     *,
-    number: int,
-    valid: bool,
     poses_mm: Sequence[tuple[float, float]] = (),
     error_code: int = 0,
 ) -> None:
-    """Write one VisionResult; Number is written last as the commit signal.
+    """Write one VisionResult; Valid=True is written last as the "done" signal.
 
-    poses_mm are (X, Y) in millimetres, as the PLC expects. Unused pose slots
-    are cleared to 0.
+    Valid means processing finished, not that holes were found: error_code 0
+    needs 1..MAX_POSES poses, any other code carries none. poses_mm are (X, Y)
+    in millimetres, as the PLC expects; unused pose slots are cleared to 0.
+    The PLC clears Valid after reading.
     """
-    if valid and not 1 <= len(poses_mm) <= MAX_POSES:
-        raise ValueError(f"a valid result needs 1..{MAX_POSES} poses")
-    if not valid and poses_mm:
-        raise ValueError("an invalid result must not carry poses")
+    if error_code == 0 and not 1 <= len(poses_mm) <= MAX_POSES:
+        raise ValueError(f"error_code 0 needs 1..{MAX_POSES} poses")
+    if error_code != 0 and poses_mm:
+        raise ValueError("a failed result must not carry poses")
     slots = [(to_plc_int(x), to_plc_int(y)) for x, y in poses_mm]
-    slots += [(0, 0)] * (MAX_POSES - len(slots))
 
     with client.lock:
-        # Withdraw the previous result so the PLC never reads a half-written one.
-        client.write("vision_result_valid", False)
-        for index, (x, y) in enumerate(slots):
-            client.write(f"vision_result_pose_{index}_x", x)
-            client.write(f"vision_result_pose_{index}_y", y)
-        client.write("vision_result_pose_count", len(poses_mm))
-        client.write("vision_result_error_code", int(error_code))
-        client.write("vision_result_valid", bool(valid))
-        client.write("vision_result_number", int(number))
+        _write_result_fields(client, slots, error_code)
+        client.write("vision_result_valid", True)
+
+
+def clear_result(client: OpcUaClient) -> None:
+    """Zero every VisionResult point and leave Valid=False."""
+    with client.lock:
+        _write_result_fields(client, [], 0)
+
+
+def _write_result_fields(client: OpcUaClient, slots: list[tuple[int, int]], error_code: int) -> None:
+    # Withdraw the previous result so the PLC never reads a half-written one.
+    client.write("vision_result_valid", False)
+    padded = slots + [(0, 0)] * (MAX_POSES - len(slots))
+    for index, (x, y) in enumerate(padded):
+        client.write(f"vision_result_pose_{index}_x", x)
+        client.write(f"vision_result_pose_{index}_y", y)
+    client.write("vision_result_pose_count", len(slots))
+    client.write("vision_result_error_code", int(error_code))
 
 
 class Heartbeat:
