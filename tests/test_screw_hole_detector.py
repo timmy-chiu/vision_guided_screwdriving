@@ -5,6 +5,8 @@ from screw_hole_detector import DetectionError, detect_holes, read_image
 import cv2
 import numpy as np
 
+IMAGE_DIR = Path(__file__).resolve().parents[1] / "image"
+
 
 def synthetic_part(count=2, dark=False):
     image = np.full((1944, 2592, 3), (66, 57, 59), dtype=np.uint8)
@@ -69,7 +71,10 @@ class DetectorTests(unittest.TestCase):
                 detect_holes(image)
 
     def test_supplied_images(self):
-        for path in sorted(Path("image").glob("*.bmp")):
+        paths = sorted(IMAGE_DIR.glob("*.bmp"))
+        if not paths:
+            self.skipTest(f"no sample images in {IMAGE_DIR} (not tracked by git)")
+        for path in paths:
             with self.subTest(path=path.name):
                 image = read_image(path)
                 holes = detect_holes(image)

@@ -37,6 +37,28 @@ except DetectionError as error:
     print(f"定位失敗：{error}")
 ```
 
+## PLC OPC UA 通訊
+
+連線資訊與點位表在 `configs/opcua_nodes.json`（`opc.tcp://192.168.1.30:4880`，匿名登入），對應 PLC 的 `Vision::VisionIO.var`／`VisionIO.typ`：
+
+| 方向 | 點位 | 型別 | 說明 |
+|---|---|---|---|
+| PLC → 電腦 | `Equipment_status` | INT | 0 復歸、1 運行、2 停止或異常 |
+| PLC → 電腦 | `Number` | INT | 拍照觸發編號，每次拍照加一（1～32767） |
+| 電腦 → PLC | `CCD_Equipment_status` | INT | 視覺設備狀態（保留） |
+| 電腦 → PLC | `CCD_Heartbeat` | INT | 心跳，0／1 交替 |
+| 電腦 → PLC | `VisionResult.Valid`／`ErrorCode`／`Number`／`PoseCount` | BOOL／INT | 視覺結果 |
+| 電腦 → PLC | `VisionResult.Pose[0..1].X`／`.Y` | INT | 孔位，單位 mm |
+
+```powershell
+python opcua_io.py --list                     # 列出點位，不連線
+python opcua_io.py --read-all                 # 讀取全部點位
+python opcua_io.py --read number
+python opcua_io.py --write ccd_heartbeat 1
+```
+
+程式中以 `commit_result()` 回寫結果：先將 `Valid` 設為 False，再寫入座標、`PoseCount`、`ErrorCode`、`Valid`，**最後寫 `VisionResult.Number`**，供 PLC 判斷整筆結果已更新。`Heartbeat` 在背景切換 `CCD_Heartbeat`。
+
 ## 演算法與適用範圍
 
 定位目標統一為**金色圓環的內側邊界**。黑色工件對應黑色外環與外圍金色材質的交界；白色工件對應暗色孔口與金色孔緣的交界。內側細小反光環不作為定位目標。框線與中心都由指定邊界重新擬合，不直接放大原框線。
@@ -57,7 +79,7 @@ python screw_hole_detector.py image --min-radius-fraction 0.07 --max-radius-frac
 ## 驗證 5 px 目標
 
 ```powershell
-& 'C:\ProgramData\anaconda3\python.exe' -m unittest -v test_screw_hole_detector
+& 'C:\ProgramData\anaconda3\python.exe' -m unittest discover -v -s tests -t .
 & 'C:\ProgramData\anaconda3\python.exe' validate_detector.py
 ```
 
