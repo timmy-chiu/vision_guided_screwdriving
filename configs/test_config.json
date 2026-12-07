@@ -1,0 +1,10 @@
+{
+  "opcua_config": "opcua_nodes.json",
+  "pose_count": 2,
+  "poses": [
+    {"x": 100.0, "y": 50.0},
+    {"x": 200.0, "y": 50.0}
+  ],
+  "error_code": 1,
+  "process_delay_ms": 200
+}

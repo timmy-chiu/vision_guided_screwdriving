@@ -8,18 +8,26 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import threading
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
+from enum import IntEnum
 from pathlib import Path
 from typing import Any, Sequence
 
 OPCUA_CONFIG_PATH = Path(__file__).resolve().parent / "configs" / "opcua_nodes.json"
+LOGGER = logging.getLogger("opcua_io")
 
-# PLC Equipment_status: 0 homing, 1 running, 2 stopped or abnormal.
-PLC_STATUS_HOMING = 0
-PLC_STATUS_RUNNING = 1
-PLC_STATUS_STOPPED = 2
+
+class EquipmentStatus(IntEnum):
+    """Shared by Equipment_status (PLC) and CCD_Equipment_status (vision PC)."""
+
+    HOMING = 0   # 復歸
+    STARTED = 1  # 啟動
+    STOPPED = 2  # 停止
+    ERROR = 3    # 異常
+
 
 MAX_POSES = 2
 INT16_MIN, INT16_MAX = -32768, 32767
@@ -237,7 +245,7 @@ class Heartbeat:
                     self._client.write("ccd_heartbeat", value)
                     value = 1 - value
                 except Exception as exc:  # noqa: BLE001 - keep beating after errors
-                    print(f"[opcua] failed to write CCD heartbeat {value}: {exc}")
+                    LOGGER.warning("failed to write CCD heartbeat %s: %s", value, exc)
             self._stop.wait(self._interval)
 
 

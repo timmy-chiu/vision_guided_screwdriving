@@ -43,12 +43,14 @@ except DetectionError as error:
 
 | 方向 | 點位 | 型別 | 說明 |
 |---|---|---|---|
-| PLC → 電腦 | `Equipment_status` | INT | 0 復歸、1 運行、2 停止或異常 |
+| PLC → 電腦 | `Equipment_status` | INT | PLC 設備狀態，見下表 |
 | PLC → 電腦 | `Number` | INT | 拍照觸發編號，每次拍照加一（1～32767） |
-| 電腦 → PLC | `CCD_Equipment_status` | INT | 視覺設備狀態（保留） |
-| 電腦 → PLC | `CCD_Heartbeat` | INT | 心跳，0／1 交替 |
+| 電腦 → PLC | `CCD_Equipment_status` | INT | 視覺設備狀態，見下表 |
+| 電腦 → PLC | `CCD_Heartbeat` | INT | 心跳，每秒 0／1 切換 |
 | 電腦 → PLC | `VisionResult.Valid`／`ErrorCode`／`Number`／`PoseCount` | BOOL／INT | 視覺結果 |
-| 電腦 → PLC | `VisionResult.Pose[0..1].X`／`.Y` | INT | 孔位，單位 mm |
+| 電腦 → PLC | `VisionResult.Pose[0..1].X`／`.Y` | INT | 孔位，單位 mm，四捨五入 |
+
+兩個狀態點位共用代碼：**0 復歸、1 啟動、2 停止、3 異常**。視覺端回報自身狀態：程式連線並初始化時寫 0，就緒後寫 1，正常結束寫 2，相機等硬體異常寫 3；之後一次成功的拍照會恢復為 1。
 
 ```powershell
 python opcua_io.py --list                     # 列出點位，不連線
@@ -57,7 +59,45 @@ python opcua_io.py --read number
 python opcua_io.py --write ccd_heartbeat 1
 ```
 
-程式中以 `commit_result()` 回寫結果：先將 `Valid` 設為 False，再寫入座標、`PoseCount`、`ErrorCode`、`Valid`，**最後寫 `VisionResult.Number`**，供 PLC 判斷整筆結果已更新。`Heartbeat` 在背景切換 `CCD_Heartbeat`。
+### 觸發流程（`vision_cycle.py`）
+
+1. 程式啟動、第一次連上 PLC 時，將全部 `VisionResult` 點位（`Valid=False`、其餘為 0）及 `Number` 清為 0；斷線重連不會再清。之後以 0 為基準，PLC 第一次計數為 1 即觸發。
+   之後每 50 ms 讀取 `Equipment_status` 與 `Number`。
+2. `Number` 改變且 PLC 為 1（啟動）時觸發一次；其他狀態下的變化只記錄並忽略。
+3. 拍照、計算螺絲孔中心並換算成真實世界座標（mm），依左到右放入 `Pose[0]`、`Pose[1]`：
+   - 一孔：`PoseCount=1`，座標寫入 `Pose[0]`，`Pose[1]` 清為 0。
+   - 兩孔：`PoseCount=2`，依序寫入 `Pose[0]`、`Pose[1]`。
+4. 回寫順序：`Valid=False` → 座標 → `PoseCount` → `ErrorCode` → `Valid` → **最後寫 `VisionResult.Number`**（等於本次觸發的 `Number`），PLC 以此判斷整筆結果已更新。
+5. 連線中斷時每秒重連；寫到一半中斷的結果會在重連後重寫。
+
+| `ErrorCode` | 意義 | `Valid` |
+|---|---|---|
+| 0 | 正常 | True |
+| 1 | 找不到螺絲孔 | False |
+| 2 | 相機等硬體異常（同時 `CCD_Equipment_status=3`） | False |
+| 9 | 其他未預期錯誤（設定錯誤、座標超出 INT 範圍等） | False |
+
+### 流程測試（不接相機、不跑演算法）
+
+`flow_test_runner.py` 走完整的 PLC 觸發與回寫流程，但每次觸發都回傳 `configs/test_config.json` 裡的固定點位：
+
+```json
+{
+  "opcua_config": "opcua_nodes.json",
+  "pose_count": 2,
+  "poses": [{"x": 100.0, "y": 50.0}, {"x": 200.0, "y": 50.0}],
+  "error_code": 1,
+  "process_delay_ms": 200
+}
+```
+
+- `pose_count`：1 或 2 取前幾個點位回傳；0 模擬找不到孔，回寫 `Valid=False` 及 `error_code`。
+- `process_delay_ms`：模擬處理時間。
+- 每次觸發都會重新讀檔，執行中直接改檔即可切換情境，不用重啟。
+
+```powershell
+python flow_test_runner.py                    # Ctrl+C 結束，結束時寫 CCD_Equipment_status=2
+```
 
 ## 演算法與適用範圍
 
