@@ -1,0 +1,83 @@
+# 螺絲孔中心定位
+
+直接執行，處理 `image/` 全部影像：
+
+```powershell
+& 'C:\ProgramData\anaconda3\python.exe' screw_hole_detector.py
+```
+
+本機已將 OpenCV 安裝在專案的 `.vendor/`，程式會自動載入，不改動 Anaconda 的套件。換環境時使用 Python 3.10 以上並安裝：
+
+```powershell
+python -m pip install -r requirements.txt
+python screw_hole_detector.py image --output results
+python screw_hole_detector.py image/mid.bmp --output results_single
+```
+
+輸出：
+
+- `results/overview.jpg`：全部偵測結果總覽。
+- `results/*_detected.png`：原解析度標註。紅色十字是中心，綠色橢圓是擬合的**金色圓環內緣**。
+- `results/centers.csv`：每孔一列，含 `x, y`、橢圓尺寸、圓周有效比例及擬合殘差。
+- `results/detections.json`：每張影像的成功／失敗狀態、處理時間、參數及孔位。
+
+座標單位是**原圖像素**，左上角為 `(0, 0)`，x 向右、y 向下；每張由左到右編號 1、2。沒有相機標定，因此不輸出 mm 或機械手臂座標。找不齊兩孔時，該張回報 `failed`，CLI 結束碼為 1，不補造中心。
+
+## 在其他程式中呼叫
+
+```python
+from screw_hole_detector import DetectionError, detect_holes, read_image
+
+image = read_image("image/mid.bmp")
+try:
+    holes = detect_holes(image)  # 也可直接傳入相機的 BGR uint8 ndarray
+    centers = [(hole.x, hole.y) for hole in holes]
+    print(centers)
+except DetectionError as error:
+    print(f"定位失敗：{error}")
+```
+
+## 演算法與適用範圍
+
+定位目標統一為**金色圓環的內側邊界**。黑色工件對應黑色外環與外圍金色材質的交界；白色工件對應暗色孔口與金色孔緣的交界。內側細小反光環不作為定位目標。框線與中心都由指定邊界重新擬合，不直接放大原框線。
+
+1. 縮圖在 Lab b 色彩通道搜尋圓形與金色區域輪廓。不使用檔名或固定孔位座標，剔除只包住反光碎片的狹長輪廓。
+2. 回到原圖，以極座標對圓周取樣，沿角度平滑並循環銜接 0°／360°。
+3. 沿徑向找第一次進入金色材質的位置，再在附近找正向色彩梯度；排除更外側刮痕或亮點。用拋物線插值精修徑向邊緣。
+4. 迭代剔除缺口及離群點、擬合橢圓並重取樣，以有效圓周比例、內外色彩差、形狀及殘差篩選。輸出 `method=gold_inner_edge`。
+
+目前假設每張恰有兩個完整可見的主鎖孔，拍攝倍率及外觀與範例接近。候選半徑預設為影像短邊的 8.5%～20%，涵蓋黑色工件較大的金圈內緣；這個範圍用來排除其他小孔。尺寸改變可調整：
+
+```powershell
+python screw_hole_detector.py image --min-radius-fraction 0.07 --max-radius-fraction 0.22
+```
+
+`score` 是候選排序分數，**不是正確率或信心機率**。`fit_residual_px` 是金屬環輪廓到橢圓的 RMS 殘差，**不是中心定位誤差**；反光顆粒會使輪廓殘差較大，但擬合中心仍可能穩定。`angle_deg` 遵循 OpenCV 橢圓短軸方向，尺寸以原圖像素表示。
+
+## 驗證 5 px 目標
+
+```powershell
+& 'C:\ProgramData\anaconda3\python.exe' -m unittest -v test_screw_hole_detector
+& 'C:\ProgramData\anaconda3\python.exe' validate_detector.py
+```
+
+- 提供的 9 張影像都定位到兩孔，共 18 個中心。
+- 每張測試亮度 ×0.8／×1.2、平移 `(37, -29)` px、旋轉 7°、縮放 0.75、像素雜訊 σ=3，共 54 組。縮放案例會換算回原圖像素；最新通過狀態及中心漂移見 `results/validation.json`。
+- 兩組空白影像測試皆正確拒絕，完整報告在 `results/validation.json`。
+- 單元測試另外檢查合成橢圓的已知中心與直徑、缺少一孔、空白、錯誤輸入及提供的全部影像。合成黑色工件的內部反光環故意偏心 `(28, -22)` px，確認程式依指定的外層金圈內緣定位。
+
+**擾動測試驗證穩定性，不能證明真實影像的絕對定位誤差小於 5 px。** 要驗收絕對誤差，需人工確認的 18 個中心。標註 JSON 格式如下（數值僅示意，請填自己的基準）：
+
+```json
+{
+  "mid.bmp": [[700.0, 970.0], [1890.0, 975.0]]
+}
+```
+
+每個檔名都提供兩個中心，再執行：
+
+```powershell
+python validate_detector.py --labels labels.json --tolerance 5
+```
+
+報告會另外列出 `absolute_accuracy`；缺少任何一張的標註會回報未通過。

@@ -1,0 +1,43 @@
+# 本機安裝的套件（OpenCV 等）
+.vendor/
+
+# 原始影像（體積大，不納入版本控制）
+image/*.bmp
+
+# 程式輸出與實驗中間檔
+artifacts/
+results/
+results_*/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# 測試與工具快取
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# 虛擬環境
+.venv/
+venv/
+env/
+.env
+
+# Jupyter
+.ipynb_checkpoints/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# 作業系統
+Thumbs.db
+Desktop.ini
+.DS_Store
