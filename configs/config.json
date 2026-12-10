@@ -13,8 +13,6 @@
     "working_width": 1100,
     "min_radius_fraction": 0.085,
     "max_radius_fraction": 0.20,
-    "hough_param1": 35,
-    "hough_param2": 32,
     "gold_b_threshold": 130,
     "gold_min_contrast": 5,
     "gold_min_axis_ratio": 0.8,

@@ -78,7 +78,6 @@ Y_mm = (y_px - origin_y_px) × mm_per_pixel_y
 | `hole_count` | `2` | 每張要找到的孔數（1 或 2，PLC 只有兩個 Pose） | 工件只有一個孔在視野內 |
 | `min_radius_fraction`／`max_radius_fraction` | `0.085`／`0.20` | 金圈半徑候選範圍，用來排除其他小孔 | **換鏡頭、改工作距離（倍率變了）時優先調整** |
 | `working_width` | `1100` | 粗搜尋時縮圖的寬度（px），只影響找候選，精修一律用原圖 | 速度不夠時調小；孔太小找不到時調大 |
-| `hough_param1`／`hough_param2` | `35`／`32` | 霍夫圓偵測的邊緣門檻／累加門檻。霍夫圓只在輪廓候選找不齊孔時才執行 | 找不到候選時調低 `hough_param2`；誤抓太多時調高 |
 | `gold_b_threshold` | `130` | Lab b 通道（128 為中性，越大越黃）達此值才算進入金色 | **光源、色溫或曝光改變時優先調整**。金色偏淡就調低，例如 128～129 |
 | `gold_min_contrast` | `5` | 金色邊界內外 b 值最少要差多少 | 金色邊界對比很弱時調低 |
 | `gold_min_axis_ratio` | `0.8` | 金圈短軸／長軸下限 | 相機斜拍、圓變扁時調低 |
@@ -170,7 +169,7 @@ python flow_test_runner.py                    # Ctrl+C 結束，結束時寫 CCD
 
 括號內是 `configs/config.json` 中對應的 `detector` 參數。
 
-1. 縮圖（`working_width`）在 Lab b 色彩通道以金色區域輪廓搜尋候選，半徑限制在 `min／max_radius_fraction`。不使用檔名或固定孔位座標，剔除只包住反光碎片的狹長輪廓。輪廓候選經步驟 2～4 找不齊 `hole_count` 個孔時，才再以霍夫圓（`hough_param1／2`）補充候選。霍夫圓每張要 0.4～2.4 s（黑色工件表面紋理多、邊緣點多），輪廓只要幾 ms；範例影像及擾動測試中輪廓都已足夠，每張約 0.1 s。
+1. 縮圖（`working_width`）在 Lab b 色彩通道以金色區域輪廓搜尋候選，半徑限制在 `min／max_radius_fraction`。不使用檔名或固定孔位座標，剔除只包住反光碎片的狹長輪廓。已移除霍夫圓候選：它每張要 0.4～2.4 s（黑色工件表面紋理多、邊緣點多），在範例影像及擾動測試中從未補到輪廓漏掉的孔，白色工件上還會抓到外圈鍍銅的半徑。整張處理約 0.1 s。
 2. 回到原圖，以極座標對圓周取樣，沿角度平滑並循環銜接 0°／360°。
 3. 沿徑向找第一次進入金色材質（b ≥ `gold_b_threshold`）的位置，再在附近找正向色彩梯度；排除更外側刮痕或亮點。用拋物線插值精修徑向邊緣。
 4. 迭代剔除缺口及離群點、擬合橢圓並重取樣，以有效圓周比例（`min_coverage`）、內外色彩差（`gold_min_contrast`）、形狀（`gold_min_axis_ratio`）及殘差（`max_residual_px`）篩選，選出 `hole_count` 個孔（`gold_inner_edge`）。

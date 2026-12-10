@@ -91,8 +91,6 @@ class DetectorConfig:
     working_width: int = 1100
     min_radius_fraction: float = 0.085
     max_radius_fraction: float = 0.20
-    hough_param1: float = 35
-    hough_param2: float = 32
     # Gold inner edge: the result for white parts, the search region for black parts.
     gold_b_threshold: float = 130
     gold_min_contrast: float = 5
@@ -117,8 +115,6 @@ class DetectorConfig:
              "working_width must be an integer >= 32"),
             (0 < self.min_radius_fraction < self.max_radius_fraction < 0.5,
              "need 0 < min_radius_fraction < max_radius_fraction < 0.5"),
-            (self.hough_param1 > 0 and self.hough_param2 > 0,
-             "hough_param1 and hough_param2 must be > 0"),
             (0 < self.gold_b_threshold < 255, "gold_b_threshold must be in 0..255"),
             (self.gold_min_contrast >= 0, "gold_min_contrast must be >= 0"),
             (0 < self.gold_min_axis_ratio <= 1, "gold_min_axis_ratio must be in (0, 1]"),

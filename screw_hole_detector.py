@@ -318,32 +318,6 @@ def _contour_candidates(
     return candidates
 
 
-def _hough_candidates(
-    lab_small: np.ndarray,
-    min_side: int,
-    scale: float,
-    sx: float,
-    sy: float,
-    config: DetectorConfig,
-) -> list[np.ndarray]:
-    """(x, y, r) in original pixels from HOUGH_GRADIENT on the downscaled chroma."""
-    # Stretch chroma for the coarse Hough proposal only; refine in original Lab.
-    color_edges = cv2.normalize(lab_small, None, 0, 255, cv2.NORM_MINMAX)
-    circles = cv2.HoughCircles(
-        color_edges,
-        cv2.HOUGH_GRADIENT,
-        dp=1.2,
-        minDist=min_side * config.min_radius_fraction * scale * 1.5,
-        param1=config.hough_param1,
-        param2=config.hough_param2,
-        minRadius=round(min_side * config.min_radius_fraction * scale),
-        maxRadius=round(min_side * config.max_radius_fraction * scale),
-    )
-    if circles is None:
-        return []
-    return [circle / np.array((sx, sy, (sx + sy) / 2)) for circle in circles[0]]
-
-
 def _refine_candidates(
     gold: np.ndarray, candidates: list[np.ndarray], config: DetectorConfig
 ) -> list[Hole]:
@@ -401,22 +375,18 @@ def detect_holes(image: np.ndarray, config: DetectorConfig | None = None) -> lis
     lab_small = cv2.GaussianBlur(
         cv2.cvtColor(small, cv2.COLOR_BGR2LAB)[:, :, 2], (0, 0), 1.5
     )
+    # HoughCircles proposals were removed: 0.4-2.4 s per image (textured black
+    # parts give many edges), never a hole the contours missed on the samples,
+    # and on white parts they lock onto the outer plating radius.
+    candidates = _contour_candidates(lab_small, min(h, w), scale, sx, sy, config)
+    if not candidates:
+        raise DetectionError("No circular hole candidates")
     gold = cv2.GaussianBlur(
         cv2.cvtColor(image, cv2.COLOR_BGR2LAB)[:, :, 2].astype(np.float32), (0, 0), 3
     )
-    # Contour proposals cost a few ms and found every hole in the samples.
-    # Hough costs 0.4-2.4 s (textured black parts give many edges), so it
-    # only runs when the contours do not yield enough reliable holes.
-    candidates = _contour_candidates(lab_small, min(h, w), scale, sx, sy, config)
-    found = _refine_candidates(gold, candidates, config)
-    selected = _select_holes(found, config.hole_count)
-    if len(selected) < config.hole_count:
-        extra = _hough_candidates(lab_small, min(h, w), scale, sx, sy, config)
-        candidates += extra
-        found += _refine_candidates(gold, extra, config)
-        selected = _select_holes(found, config.hole_count)
-    if not candidates:
-        raise DetectionError("No circular hole candidates")
+    selected = _select_holes(
+        _refine_candidates(gold, candidates, config), config.hole_count
+    )
     if len(selected) != config.hole_count:
         raise DetectionError(
             f"Expected {config.hole_count} reliable holes, found {len(selected)}"
