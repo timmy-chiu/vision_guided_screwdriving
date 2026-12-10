@@ -6,18 +6,31 @@ import json
 import time
 from itertools import permutations
 from screw_hole_detector import read_image, detect_holes, DetectionError
+from vision_config import CONFIG_PATH, load_config
 import cv2
 import numpy as np
+
+
+def match_errors(actual: np.ndarray, expected: np.ndarray) -> np.ndarray:
+    """Per-hole distances under the pairing with the smallest total distance."""
+    return min(
+        (
+            np.linalg.norm(actual[list(order)] - expected, axis=1)
+            for order in permutations(range(len(expected)))
+        ),
+        key=lambda e: sum(e),
+    )
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, default=Path("image"))
+    parser.add_argument("--config", type=Path, default=CONFIG_PATH)
     parser.add_argument("--output", type=Path, default=Path("results/validation.json"))
     parser.add_argument(
         "--labels",
         type=Path,
-        help="JSON mapping filename to two manually labeled [x,y] centers",
+        help="JSON mapping filename to the manually labeled [x,y] centers of its open holes",
     )
     parser.add_argument("--tolerance", type=float, default=5)
     args = parser.parse_args()
@@ -26,6 +39,7 @@ def main():
         parser.error(f"No BMP images found: {args.input}")
     if args.tolerance <= 0:
         parser.error("Tolerance must be positive")
+    detector = load_config(args.config).detector
     labels = (
         json.loads(args.labels.read_text(encoding="utf-8-sig")) if args.labels else None
     )
@@ -34,7 +48,7 @@ def main():
     for path in paths:
         image = read_image(path)
         try:
-            base = np.array([(h.x, h.y) for h in detect_holes(image)])
+            base = np.array([(h.x, h.y) for h in detect_holes(image, detector)])
         except DetectionError as exc:
             records.append(
                 {
@@ -57,24 +71,29 @@ def main():
                 )
             else:
                 expected = np.asarray(labels[path.name], dtype=float)
-                if expected.shape != (2, 2) or not np.isfinite(expected).all():
+                if (
+                    expected.ndim != 2
+                    or expected.shape[1] != 2
+                    or not 1 <= len(expected) <= detector.max_holes
+                    or not np.isfinite(expected).all()
+                ):
                     parser.error(
-                        f"Invalid labels for {path.name}; expected two finite [x,y] pairs"
+                        f"Invalid labels for {path.name}; expected 1..{detector.max_holes}"
+                        " finite [x,y] pairs"
                     )
-                errors = min(
-                    (
-                        np.linalg.norm(base[list(order)] - expected, axis=1)
-                        for order in permutations(range(2))
-                    ),
-                    key=lambda e: sum(e),
-                )
-                records.append(
-                    {
-                        "image": path.name,
-                        "variant": "absolute_accuracy",
+                if len(expected) != len(base):
+                    record = {
+                        "passed": False,
+                        "error": f"Detected {len(base)} holes, labeled {len(expected)}",
+                    }
+                else:
+                    errors = match_errors(base, expected)
+                    record = {
                         "max_error_px": float(max(errors)),
                         "passed": bool(max(errors) <= args.tolerance),
                     }
+                records.append(
+                    {"image": path.name, "variant": "absolute_accuracy", **record}
                 )
         height, width = image.shape[:2]
         translation = np.float64([[1, 0, 37], [0, 1, -29]])
@@ -115,15 +134,14 @@ def main():
         for name, variant, expected in variants:
             try:
                 start = time.perf_counter()
-                holes = detect_holes(variant)
+                holes = detect_holes(variant, detector)
                 actual = np.array([(h.x, h.y) for h in holes])
-                errors = min(
-                    (
-                        np.linalg.norm(actual[list(order)] - expected, axis=1)
-                        for order in permutations(range(2))
-                    ),
-                    key=lambda e: sum(e),
-                )
+                if len(actual) != len(expected):
+                    # A hole lost (or gained) under perturbation is a failure.
+                    raise DetectionError(
+                        f"Found {len(actual)} holes, original image has {len(expected)}"
+                    )
+                errors = match_errors(actual, expected)
                 if name == "resize_0.75":
                     errors /= 0.75
                 record = {
@@ -147,7 +165,7 @@ def main():
         ("gray", np.full((1944, 2592, 3), 100, np.uint8)),
     ]:
         try:
-            detect_holes(image)
+            detect_holes(image, detector)
             passed = False
         except DetectionError:
             passed = True

@@ -17,25 +17,79 @@ python screw_hole_detector.py image/mid.bmp --output results_single
 輸出：
 
 - `results/overview.jpg`：全部偵測結果總覽。
-- `results/*_detected.png`：原解析度標註。紅色十字是中心，綠色橢圓是擬合的**金色圓環內緣**。
-- `results/centers.csv`：每孔一列，含 `x, y`、橢圓尺寸、圓周有效比例及擬合殘差。
-- `results/detections.json`：每張影像的成功／失敗狀態、處理時間、參數及孔位。
+- `results/*_detected.png`：原解析度標註。紅色十字是中心，綠色橢圓是擬合的定位邊界（黑色工件：**顆粒銀環外緣**；白色工件：**金色圓環內緣**）。
+- `results/centers.csv`：每孔一列，含 `x, y`、橢圓尺寸、圓周有效比例及擬合殘差；已標定時另有 `x_mm, y_mm` 及實際送給 PLC 的整數 `x_plc, y_plc`。
+- `results/detections.json`：每張影像的成功／失敗狀態、處理時間、使用的設定及孔位。
 
-座標單位是**原圖像素**，左上角為 `(0, 0)`，x 向右、y 向下；每張由左到右編號 1、2。沒有相機標定，因此不輸出 mm 或機械手臂座標。找不齊兩孔時，該張回報 `failed`，CLI 結束碼為 1，不補造中心。
+演算法以**原圖像素**計算，左上角為 `(0, 0)`，x 向右、y 向下；每張由左到右編號 1、2。`configs/config.json` 填入每像素 mm 後才會輸出 mm 及 PLC 值。每張回傳找到的開孔，最多 `max_holes` 個；另一孔已鎖螺絲時只回傳一孔，屬正常結果。一個開孔都找不到時，該張回報 `failed`，CLI 結束碼為 1，不補造中心。
+
+```powershell
+python screw_hole_detector.py image --config configs/config.json   # 預設即此檔，可指定其他設定檔比較
+```
 
 ## 在其他程式中呼叫
 
 ```python
 from screw_hole_detector import DetectionError, detect_holes, read_image
+from vision_config import load_config
 
+config = load_config()  # configs/config.json
 image = read_image("image/mid.bmp")
 try:
-    holes = detect_holes(image)  # 也可直接傳入相機的 BGR uint8 ndarray
-    centers = [(hole.x, hole.y) for hole in holes]
-    print(centers)
+    holes = detect_holes(image, config.detector)  # 也可直接傳入相機的 BGR uint8 ndarray
+    poses_mm = [config.calibration.pixel_to_mm(h.x, h.y) for h in holes]
+    print(poses_mm)  # PoseProvider.locate() 回傳這個；回寫 PLC 時才換成 0.001 mm 整數
 except DetectionError as error:
     print(f"定位失敗：{error}")
 ```
+
+## 設定檔 `configs/config.json`
+
+缺少的鍵使用預設值；拼錯或不認得的鍵會直接報錯，不會被默默忽略。用記事本存檔（含 BOM）也能讀。
+
+### `plc`：回寫單位
+
+| 鍵 | 預設 | 說明 |
+|---|---|---|
+| `position_unit_mm` | `0.001` | `Pose.X／Y` 的單位。送出值 = mm ÷ 0.001，四捨五入成整數：0.002 mm → `2`、12.3456 mm → `12346`、-0.0025 mm → `-3`。以十進位計算，避免浮點誤差（1.0005 mm 為 `1001`，不是 1000）。 |
+
+PLC 的 `Pose.X／Y` 是 INT（-32768～32767），以 0.001 mm 為單位時只能表示 **±32.767 mm**。超出時該次回報 `ErrorCode=9`，不送出截斷值。影像範圍內的座標通常不會超出（例如 0.0022 mm/px 時整張影像約 5.70 × 4.28 mm）；若要送手臂的絕對座標，通常會超過 32 mm，需把 PLC 端改為 DINT。
+
+### `calibration`：像素 → mm
+
+```
+X_mm = (x_px - origin_x_px) × mm_per_pixel_x
+Y_mm = (y_px - origin_y_px) × mm_per_pixel_y
+```
+
+| 鍵 | 預設 | 說明 |
+|---|---|---|
+| `mm_per_pixel_x`／`mm_per_pixel_y` | `null` | 每像素對應幾 mm，兩個都要填。拍一把尺或已知尺寸的治具：實際長度 mm ÷ 影像中的像素長度。`null` 表示尚未標定，此時換算會報錯，不會把像素當 mm 送出。 |
+| `origin_x_px`／`origin_y_px` | `0` | 座標原點在影像中的像素位置，例如以影像中心為原點填 `1296`、`972`。 |
+
+座標軸方向沿用影像（x 向右、y 向下）。相機與手臂軸向不同（翻轉、旋轉）或有鏡頭畸變時，需要另做手眼標定，目前不處理。
+
+### `detector`：演算法參數
+
+預設值是以 `image/` 的範例影像調出來的。改完先跑 `validate_detector.py`（會讀同一份設定）確認範例仍全部通過。比例參數以影像短邊為基準；`ring_*` 比例以金圈半徑為基準。
+
+| 鍵 | 預設 | 作用 | 何時調整 |
+|---|---|---|---|
+| `max_holes` | `2` | 每張最多回傳幾個開孔（1 或 2，PLC 只有兩個 Pose）；找到較少屬正常，一個都沒有才算失敗 | 視野內只有一個孔 |
+| `min_radius_fraction`／`max_radius_fraction` | `0.085`／`0.20` | 金圈半徑候選範圍，用來排除其他小孔 | **換鏡頭、改工作距離（倍率變了）時優先調整** |
+| `working_width` | `1100` | 粗搜尋時縮圖的寬度（px），只影響找候選，精修一律用原圖 | 速度不夠時調小；孔太小找不到時調大 |
+| `gold_b_threshold` | `130` | Lab b 通道（128 為中性，越大越黃）達此值才算進入金色 | **光源、色溫或曝光改變時優先調整**。金色偏淡就調低，例如 128～129 |
+| `gold_min_contrast` | `5` | 金色邊界內外 b 值最少要差多少 | 金色邊界對比很弱時調低 |
+| `gold_min_axis_ratio` | `0.8` | 金圈短軸／長軸下限 | 相機斜拍、圓變扁時調低 |
+| `ring_search_min`／`ring_search_max` | `0.45`／`0.88` | 黑色工件：在金圈半徑的這個比例範圍內找顆粒銀環 | 銀環與金圈的尺寸比例不同的工件；`ring_search_max` 須落在銀環外側平滑的黑環上 |
+| `ring_min_contrast_ratio`／`ring_min_contrast` | `2.0`／`4.0` | 銀環紋理至少是黑環的幾倍、至少相差多少，才判定為**黑色工件** | 黑色工件被誤判成白色時調低；白色工件被誤判成黑色時調高 |
+| `ring_edge_threshold` | `0.3` | 由黑環往銀環紋理值爬升到幾成時視為銀環外緣 | 外緣稀疏顆粒太多、邊界不穩時調高至 0.4～0.5（中心變化 < 0.5 px，主要改變半徑） |
+| `ring_min_axis_ratio` | `0.9` | 銀環短軸／長軸下限 | 斜拍時調低 |
+| `ring_max_center_offset` | `0.15` | 銀環中心與金圈中心最大偏移（金圈半徑的比例） | 鍍銅偏心特別大時調高 |
+| `min_coverage` | `0.60` | 有效圓周比例下限（兩種工件共用） | 孔緣常被遮擋、反光時調低；要更嚴格時調高 |
+| `max_residual_px` | `5.0` | 擬合殘差上限（px） | 邊緣粗糙但中心穩定時調高 |
+
+其他常數（極座標取樣角度數、平滑核、迭代次數、離群點剔除門檻等）與演算法結構相關，維持在程式內。
 
 ## PLC OPC UA 通訊
 
@@ -49,7 +103,7 @@ except DetectionError as error:
 | 電腦 → PLC | `CCD_Heartbeat` | INT | 心跳，每秒 0／1 切換 |
 | 電腦 ⇄ PLC | `VisionResult.Valid` | BOOL | 處理完畢：電腦寫 1，PLC 讀完清 0 |
 | 電腦 → PLC | `VisionResult.ErrorCode`／`PoseCount` | INT | 視覺結果 |
-| 電腦 → PLC | `VisionResult.Pose[0..1].X`／`.Y` | INT | 孔位，單位 mm，四捨五入 |
+| 電腦 → PLC | `VisionResult.Pose[0..1].X`／`.Y` | INT | 孔位，單位 **0.001 mm**（`plc.position_unit_mm`），四捨五入成整數：0.002 mm → 2 |
 
 兩個狀態點位共用代碼：**0 停止、1 運行、2 復歸、3 異常**。視覺端回報自身狀態：程式連線並初始化時寫 2，就緒後寫 1，正常結束寫 0，相機等硬體異常寫 3；之後一次成功的拍照會恢復為 1。
 
@@ -66,7 +120,7 @@ python opcua_io.py --write ccd_trigger 1      # 手動觸發一次拍照
    之後每 50 ms 讀取 `CCDTrigger`。
 2. `CCDTrigger=1` 且 PLC 為 1（運行）時觸發；PLC 不是運行時先不處理，`CCDTrigger` 保持 1，等 PLC 進入運行再拍。
 3. 拍照，拍完立刻寫 `CCDTrigger=0`（拍照失敗也會清 0）。
-4. 計算螺絲孔中心並換算成真實世界座標（mm），依左到右放入 `Pose[0]`、`Pose[1]`：
+4. 計算螺絲孔中心，依 `calibration` 換算成 mm，再除以 `position_unit_mm` 四捨五入成整數（12.3456 mm → 12346），依左到右放入 `Pose[0]`、`Pose[1]`：
    - 一孔：`PoseCount=1`，座標寫入 `Pose[0]`，`Pose[1]` 清為 0。
    - 兩孔：`PoseCount=2`，依序寫入 `Pose[0]`、`Pose[1]`。
 5. 回寫順序：`Valid=False` → 座標 → `PoseCount` → `ErrorCode` → **最後寫 `Valid=True`**，PLC 以此判斷處理完畢，讀完將 `Valid` 清 0。
@@ -89,12 +143,13 @@ python opcua_io.py --write ccd_trigger 1      # 手動觸發一次拍照
 {
   "opcua_config": "opcua_nodes.json",
   "pose_count": 2,
-  "poses": [{"x": 100.0, "y": 50.0}, {"x": 200.0, "y": 50.0}],
+  "poses": [{"x": 10000, "y": 5000}, {"x": 20000, "y": 5000}],
   "error_code": 1,
   "process_delay_ms": 200
 }
 ```
 
+- `poses`：直接填 PLC 收到的整數，**1 = 0.001 mm**（`position_unit_mm`），範圍 -32768～32767，不接受小數。上例 PLC 收到 `(10000, 5000)`、`(20000, 5000)`，即 (10 mm, 5 mm)、(20 mm, 5 mm)。
 - `pose_count`：1 或 2 取前幾個點位回傳；0 模擬找不到孔，回寫 `PoseCount=0` 及 `error_code`（`Valid` 仍寫 1）。
 - `process_delay_ms`：模擬處理時間。
 - 每次觸發都會重新讀檔，執行中直接改檔即可切換情境，不用重啟。
@@ -113,18 +168,29 @@ python flow_test_runner.py                    # Ctrl+C 結束，結束時寫 CCD
 
 ## 演算法與適用範圍
 
-定位目標統一為**金色圓環的內側邊界**。黑色工件對應黑色外環與外圍金色材質的交界；白色工件對應暗色孔口與金色孔緣的交界。內側細小反光環不作為定位目標。框線與中心都由指定邊界重新擬合，不直接放大原框線。
+定位目標依工件而定，由影像內容自動判斷，不看檔名：
 
-1. 縮圖在 Lab b 色彩通道搜尋圓形與金色區域輪廓。不使用檔名或固定孔位座標，剔除只包住反光碎片的狹長輪廓。
+- **黑色工件**：**顆粒銀環的外緣**，即黑色外環與內側顆粒狀銀色環的交界（標註範例 `image/right_black_3_mark.bmp`）。外層鍍銅不一定是正圓，其中心與螺絲孔可偏差 10～20 px，因此只用來圈定搜尋範圍。輸出 `method=granular_ring_outer_edge`。
+- **白色工件**：沒有顆粒銀環，定位**金色圓環的內側邊界**，即暗色孔口與金色孔緣的交界。輸出 `method=gold_inner_edge`。
+
+框線與中心都由指定邊界重新擬合，不直接放大原框線。
+
+括號內是 `configs/config.json` 中對應的 `detector` 參數。
+
+1. 縮圖（`working_width`）在 Lab b 色彩通道以金色區域輪廓搜尋候選，半徑限制在 `min／max_radius_fraction`。不使用檔名或固定孔位座標，剔除只包住反光碎片的狹長輪廓。已移除霍夫圓候選：它每張要 0.4～2.4 s（黑色工件表面紋理多、邊緣點多），在範例影像及擾動測試中從未補到輪廓漏掉的孔，白色工件上還會抓到外圈鍍銅的半徑。整張處理約 0.1 s。
 2. 回到原圖，以極座標對圓周取樣，沿角度平滑並循環銜接 0°／360°。
-3. 沿徑向找第一次進入金色材質的位置，再在附近找正向色彩梯度；排除更外側刮痕或亮點。用拋物線插值精修徑向邊緣。
-4. 迭代剔除缺口及離群點、擬合橢圓並重取樣，以有效圓周比例、內外色彩差、形狀及殘差篩選。輸出 `method=gold_inner_edge`。
+3. 沿徑向找第一次進入金色材質（b ≥ `gold_b_threshold`）的位置，再在附近找正向色彩梯度；排除更外側刮痕或亮點。用拋物線插值精修徑向邊緣。
+4. 迭代剔除缺口及離群點、擬合橢圓並重取樣，以有效圓周比例（`min_coverage`）、內外色彩差（`gold_min_contrast`）、形狀（`gold_min_axis_ratio`）及殘差（`max_residual_px`）篩選，依分數最多選出 `max_holes` 個孔（`gold_inner_edge`）。
+5. 在金圈內 `ring_search_min`～`ring_search_max`（0.45～0.88）倍半徑範圍計算局部紋理強度（灰階高頻能量）。顆粒銀環的紋理明顯高於外側平滑的黑環時（中位數至少 `ring_min_contrast_ratio` 倍且相差 ≥ `ring_min_contrast`），判定為黑色工件：
+   每條射線**由外往內**找第一個高於門檻（黑環值往銀環值 `ring_edge_threshold`＝30%）的位置，避開顆粒間的暗縫；迭代剔除離群點、擬合橢圓，並以銀環本身重新置中再取樣兩次。輸出 `granular_ring_outer_edge`。
+   有銀環但擬合品質不足時（有效圓周 < `min_coverage`、殘差 > `max_residual_px`、長短軸比 < `ring_min_axis_ratio`、偏離金圈中心 > `ring_max_center_offset` 等）直接回報失敗，不退回鍍銅邊界；這種孔確定是開著的，不能當成已鎖螺絲而略過。
+6. 同一工件的兩孔種類相同，黑色工件的每個開孔都有顆粒銀環。若有孔判定有銀環，另一個只有金色邊界、沒有銀環的孔視為螺絲頭擋住的孔，不回傳。
 
-目前假設每張恰有兩個完整可見的主鎖孔，拍攝倍率及外觀與範例接近。候選半徑預設為影像短邊的 8.5%～20%，涵蓋黑色工件較大的金圈內緣；這個範圍用來排除其他小孔。尺寸改變可調整：
+目前假設開孔完整可見，拍攝倍率及外觀與範例接近。
 
-```powershell
-python screw_hole_detector.py image --min-radius-fraction 0.07 --max-radius-fraction 0.22
-```
+**已鎖螺絲的孔尚未用實拍照片驗證。** 以塗掉一孔的模擬影像測試：整個金環被蓋住時正確只回傳開孔；白色工件若螺絲頭外圍仍看得到金環，被蓋住的孔會被當成開孔回傳（黑色工件由第 6 步排除）。另外，漏偵測的開孔和已鎖螺絲在結果上無法區分，都只是少回傳一孔。取得一孔已鎖螺絲的實拍照片後需再驗證。
+
+候選半徑預設為影像短邊的 8.5%～20%，涵蓋黑色工件較大的金圈內緣；這個範圍用來排除其他小孔。倍率改變時調整 `config.json` 的 `min_radius_fraction`／`max_radius_fraction`。
 
 `score` 是候選排序分數，**不是正確率或信心機率**。`fit_residual_px` 是金屬環輪廓到橢圓的 RMS 殘差，**不是中心定位誤差**；反光顆粒會使輪廓殘差較大，但擬合中心仍可能穩定。`angle_deg` 遵循 OpenCV 橢圓短軸方向，尺寸以原圖像素表示。
 
@@ -135,10 +201,11 @@ python screw_hole_detector.py image --min-radius-fraction 0.07 --max-radius-frac
 & 'C:\ProgramData\anaconda3\python.exe' validate_detector.py
 ```
 
+- `validate_detector.py` 使用 `configs/config.json` 的 `detector` 參數（`--config` 可指定其他檔），單元測試使用程式內建預設值。
 - 提供的 9 張影像都定位到兩孔，共 18 個中心。
 - 每張測試亮度 ×0.8／×1.2、平移 `(37, -29)` px、旋轉 7°、縮放 0.75、像素雜訊 σ=3，共 54 組。縮放案例會換算回原圖像素；最新通過狀態及中心漂移見 `results/validation.json`。
 - 兩組空白影像測試皆正確拒絕，完整報告在 `results/validation.json`。
-- 單元測試另外檢查合成橢圓的已知中心與直徑、缺少一孔、空白、錯誤輸入及提供的全部影像。合成黑色工件的內部反光環故意偏心 `(28, -22)` px，確認程式依指定的外層金圈內緣定位。
+- 單元測試另外檢查合成橢圓的已知中心與直徑、只有一個開孔、黑色工件一孔被螺絲頭擋住、空白、錯誤輸入及提供的全部影像。合成黑色工件的外層鍍銅故意偏心 `(28, -22)` px，確認程式依顆粒銀環外緣定位。紋理濾波會使顆粒邊界略為外擴，`diameter_*` 可能大幾個 px；外擴各方向一致，不影響中心。
 
 **擾動測試驗證穩定性，不能證明真實影像的絕對定位誤差小於 5 px。** 要驗收絕對誤差，需人工確認的 18 個中心。標註 JSON 格式如下（數值僅示意，請填自己的基準）：
 

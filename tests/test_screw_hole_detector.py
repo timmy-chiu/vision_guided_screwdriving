@@ -1,7 +1,9 @@
+import math
 import unittest
 from pathlib import Path
 
 from screw_hole_detector import DetectionError, detect_holes, read_image
+from vision_config import DetectorConfig
 import cv2
 import numpy as np
 
@@ -11,22 +13,26 @@ IMAGE_DIR = Path(__file__).resolve().parents[1] / "image"
 def synthetic_part(count=2, dark=False):
     image = np.full((1944, 2592, 3), (66, 57, 59), dtype=np.uint8)
     centers = [(720, 950), (1880, 985)][:count]
+    rng = np.random.default_rng(7)
     if dark:
         cv2.rectangle(image, (450, 390), (2150, 1530), (65, 120, 140), -1)
+        # Granular silver texture: ~3 px grains, as on the real black parts.
+        grains = rng.integers(0, 2, (648, 864), dtype=np.uint8) * 110 + 70
+        grains = cv2.resize(grains, (2592, 1944), interpolation=cv2.INTER_NEAREST)
+        grains = cv2.cvtColor(grains, cv2.COLOR_GRAY2BGR)
     for center in centers:
-        cv2.ellipse(image, (center, (740, 720), 7), (65, 120, 140), -1, cv2.LINE_AA)
         if dark:
-            cv2.ellipse(image, (center, (660, 640), 7), (65, 60, 57), -1, cv2.LINE_AA)
-            # The inner reflector is deliberately eccentric: the requested
-            # center belongs to the OUTER gold/black interface.
-            inner_center = (center[0] + 28, center[1] - 22)
-            cv2.ellipse(
-                image, (inner_center, (490, 470), 7), (155, 163, 155), -1, cv2.LINE_AA
-            )
-            cv2.ellipse(
-                image, (inner_center, (440, 420), 7), (65, 60, 57), -1, cv2.LINE_AA
-            )
+            # The copper plating is deliberately NOT concentric: the requested
+            # center belongs to the granular ring's outer edge.
+            plating = (center[0] + 28, center[1] - 22)
+            cv2.ellipse(image, (plating, (740, 720), 7), (65, 120, 140), -1, cv2.LINE_AA)
+            cv2.ellipse(image, (plating, (660, 640), 7), (65, 60, 57), -1, cv2.LINE_AA)
+            ring = np.zeros(image.shape[:2], np.uint8)
+            cv2.ellipse(ring, (center, (500, 496), 7), 255, -1)
+            cv2.ellipse(ring, (center, (400, 396), 7), 0, -1)
+            image[ring > 0] = grains[ring > 0]
         else:
+            cv2.ellipse(image, (center, (740, 720), 7), (65, 120, 140), -1, cv2.LINE_AA)
             cv2.ellipse(image, (center, (430, 410), 7), (65, 60, 57), -1, cv2.LINE_AA)
     image = cv2.GaussianBlur(image, (0, 0), 2)
     return image, np.asarray(centers, dtype=float)
@@ -42,16 +48,47 @@ class DetectorTests(unittest.TestCase):
                 self.assertLess(
                     float(np.linalg.norm(actual - expected, axis=1).max()), 5
                 )
-                expected_size = (660, 640) if dark else (430, 410)
+                expected_size = (500, 496) if dark else (430, 410)
+                method = "granular_ring_outer_edge" if dark else "gold_inner_edge"
+                # The texture filter spreads high-contrast synthetic grains
+                # outward evenly: the diameter grows, the center does not.
+                size_tolerance = 20 if dark else 5
                 for hole in holes:
-                    self.assertEqual(hole.method, "gold_inner_edge")
-                    self.assertLess(abs(hole.diameter_major - expected_size[0]), 5)
-                    self.assertLess(abs(hole.diameter_minor - expected_size[1]), 5)
+                    self.assertEqual(hole.method, method)
+                    self.assertLess(
+                        abs(hole.diameter_major - expected_size[0]), size_tolerance
+                    )
+                    self.assertLess(
+                        abs(hole.diameter_minor - expected_size[1]), size_tolerance
+                    )
 
-    def test_one_hole_is_rejected(self):
-        image, _ = synthetic_part(count=1)
-        with self.assertRaises(DetectionError):
-            detect_holes(image)
+    def test_one_open_hole_is_returned(self):
+        # The other hole already holds a screw: one hole is a normal result.
+        for dark in (False, True):
+            with self.subTest(dark=dark):
+                image, expected = synthetic_part(count=1, dark=dark)
+                holes = detect_holes(image)
+                self.assertEqual(len(holes), 1)
+                self.assertLess(math.dist((holes[0].x, holes[0].y), expected[0]), 5)
+
+    def test_screwed_black_hole_is_ignored(self):
+        # A screw head hides the granular ring but leaves the gold plating
+        # edge, which alone looks like a white part's hole.
+        image, expected = synthetic_part(dark=True)
+        screwed = tuple(int(v) for v in expected[1])
+        cv2.ellipse(image, (screwed, (560, 540), 7), (65, 60, 57), -1, cv2.LINE_AA)
+        holes = detect_holes(image)
+        self.assertEqual(len(holes), 1)
+        self.assertEqual(holes[0].method, "granular_ring_outer_edge")
+        self.assertLess(math.dist((holes[0].x, holes[0].y), expected[0]), 5)
+
+    def test_max_holes_one(self):
+        image, expected = synthetic_part()
+        holes = detect_holes(image, DetectorConfig(max_holes=1))
+        self.assertEqual(len(holes), 1)
+        self.assertLess(
+            min(math.dist((holes[0].x, holes[0].y), center) for center in expected), 5
+        )
 
     def test_nonmetal_circles_are_rejected(self):
         image, _ = synthetic_part()
@@ -84,8 +121,11 @@ class DetectorTests(unittest.TestCase):
                     self.assertTrue(0 < hole.x < image.shape[1])
                     self.assertTrue(0 < hole.y < image.shape[0])
                     if "black" in path.stem:
-                        self.assertGreater(hole.diameter_minor, 600)
-                        self.assertLess(hole.diameter_major, 800)
+                        self.assertEqual(hole.method, "granular_ring_outer_edge")
+                        self.assertGreater(hole.diameter_minor, 440)
+                        self.assertLess(hole.diameter_major, 560)
+                    else:
+                        self.assertEqual(hole.method, "gold_inner_edge")
 
 
 if __name__ == "__main__":

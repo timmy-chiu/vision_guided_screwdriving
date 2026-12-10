@@ -77,13 +77,13 @@ class VisionCycleTests(unittest.TestCase):
 
     def test_two_holes(self):
         plc = FakePlc(trigger=1)
-        cycle = VisionCycle(plc, StubProvider([(100.4, 50.5), (200.0, -50.5)]))
+        cycle = VisionCycle(plc, StubProvider([(10.0004, 5.0005), (20.0, -5.0005)]))
         result = cycle.poll_once()
         self.assertTrue(result.ok)
         v = plc.values
         self.assertEqual(v["ccd_trigger"], 0)
         self.assertEqual(v["vision_result_pose_count"], 2)
-        self.assertEqual(v["vision_result_pose"], [(100, 51), (200, -51)])
+        self.assertEqual(v["vision_result_pose"], [(10000, 5001), (20000, -5001)])  # 0.001 mm
         self.assertEqual(v["vision_result_error_code"], 0)
         self.assertEqual(plc.writes[-1], ("vision_result_valid", True))
         self.assertIsNone(cycle.poll_once())  # trigger is 0 now: no second shot
@@ -105,7 +105,12 @@ class VisionCycleTests(unittest.TestCase):
         VisionCycle(plc, StubProvider([(10.0, 20.0)])).poll_once()
         v = plc.values
         self.assertEqual(v["vision_result_pose_count"], 1)
-        self.assertEqual(v["vision_result_pose"], [(10, 20), (0, 0)])
+        self.assertEqual(v["vision_result_pose"], [(10000, 20000), (0, 0)])
+
+    def test_unit_from_config(self):
+        plc = FakePlc(trigger=1)
+        VisionCycle(plc, StubProvider([(10.4, 20.5)]), unit_mm=1).poll_once()
+        self.assertEqual(plc.values["vision_result_pose"], [(10, 21), (0, 0)])
 
     def test_trigger_waits_until_plc_running(self):
         for status in (EquipmentStatus.HOMING, EquipmentStatus.STOPPED, EquipmentStatus.ERROR):
@@ -130,7 +135,7 @@ class VisionCycleTests(unittest.TestCase):
         self.assertEqual(v["ccd_trigger"], 0)
 
     def test_bad_provider_output_is_internal_error(self):
-        for outcome in ([], [(0, 0)] * 3, [(40000.0, 0.0)], RuntimeError("boom")):
+        for outcome in ([], [(0, 0)] * 3, [(32.768, 0.0)], RuntimeError("boom")):
             with self.subTest(outcome=outcome):
                 plc = FakePlc(trigger=1)
                 cycle = VisionCycle(plc, StubProvider(outcome))
@@ -170,7 +175,7 @@ class VisionCycleTests(unittest.TestCase):
         self.assertIsNone(cycle.poll_once())  # pending result written, no new trigger
         self.assertIsNone(cycle.pending)
         self.assertTrue(plc.values["vision_result_valid"])
-        self.assertEqual(plc.values["vision_result_pose"], [(5, 6), (0, 0)])
+        self.assertEqual(plc.values["vision_result_pose"], [(5000, 6000), (0, 0)])
 
     def test_startup_reports_homing_then_running(self):
         plc = FakePlc()
@@ -238,7 +243,17 @@ class FlowTestConfigTests(unittest.TestCase):
     def test_pose_count_selects_poses(self):
         poses = [{"x": 1, "y": 2}, {"x": 3, "y": 4}]
         path = self.write_config({"pose_count": 1, "poses": poses, "process_delay_ms": 0})
-        self.assertEqual(self.shoot(path), [(1.0, 2.0)])
+        self.assertEqual(self.shoot(path), [(0.001, 0.002)])  # mm, 1 = 0.001 mm
+
+    def test_plc_receives_configured_ints(self):
+        poses = [{"x": 1, "y": -1}, {"x": 32767, "y": -32768}]
+        path = self.write_config({"pose_count": 2, "poses": poses, "process_delay_ms": 0})
+        for unit_mm in (0.001, 0.01):
+            with self.subTest(unit_mm=unit_mm):
+                plc = FakePlc(trigger=1)
+                provider = FixedPoseProvider(path, unit_mm=unit_mm)
+                self.assertTrue(VisionCycle(plc, provider, unit_mm=unit_mm).poll_once().ok)
+                self.assertEqual(plc.values["vision_result_pose"], [(1, -1), (32767, -32768)])
 
     def test_pose_count_zero_simulates_failure(self):
         path = self.write_config({"pose_count": 0, "poses": [], "error_code": 1})
@@ -251,6 +266,11 @@ class FlowTestConfigTests(unittest.TestCase):
             {"pose_count": 3, "poses": [{"x": 0, "y": 0}] * 3},
             {"pose_count": 2, "poses": [{"x": 0, "y": 0}]},
             {"pose_count": 0, "poses": [], "error_code": 0},
+            {"pose_count": 1, "poses": [{"x": 1.5, "y": 0}]},  # INT only
+            {"pose_count": 1, "poses": [{"x": 1.0, "y": 0}]},
+            {"pose_count": 1, "poses": [{"x": "1", "y": 0}]},
+            {"pose_count": 1, "poses": [{"x": True, "y": 0}]},
+            {"pose_count": 1, "poses": [{"x": 32768, "y": 0}]},
         ):
             with self.subTest(data=data):
                 with self.assertRaises(ValueError):

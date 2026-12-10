@@ -1,0 +1,167 @@
+"""Settings in configs/config.json: PLC position unit, pixel calibration and
+screw-hole detector parameters (meaning and tuning hints in README).
+
+Missing keys take the defaults below. Unknown keys are rejected, so a typo
+cannot be silently ignored.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+CONFIG_PATH = Path(__file__).resolve().parent / "configs" / "config.json"
+DEFAULT_POSITION_UNIT_MM = 0.001
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _require(checks: list[tuple[bool, str]]) -> None:
+    errors = [message for ok, message in checks if not ok]
+    if errors:
+        raise ValueError("; ".join(errors))
+
+
+@dataclass(frozen=True)
+class PlcConfig:
+    # VisionResult.Pose X/Y are INT counts of this many mm: at 0.001, 0.002 mm is sent as 2.
+    position_unit_mm: float = DEFAULT_POSITION_UNIT_MM
+
+    def __post_init__(self) -> None:
+        _require([(self.position_unit_mm > 0, "plc.position_unit_mm must be > 0")])
+
+
+@dataclass(frozen=True)
+class Calibration:
+    """Pixel -> mm: ((x - origin_x_px) * mm_per_pixel_x, (y - origin_y_px) * mm_per_pixel_y).
+
+    Image axes are kept (x right, y down). mm_per_pixel null means not
+    calibrated yet: converting then raises instead of sending pixels as mm.
+    """
+
+    mm_per_pixel_x: float | None = None
+    mm_per_pixel_y: float | None = None
+    origin_x_px: float = 0.0
+    origin_y_px: float = 0.0
+
+    def __post_init__(self) -> None:
+        _require([
+            *(
+                (value is None or (_is_number(value) and value > 0),
+                 f"calibration.{name} must be null or > 0")
+                for name, value in (
+                    ("mm_per_pixel_x", self.mm_per_pixel_x),
+                    ("mm_per_pixel_y", self.mm_per_pixel_y),
+                )
+            ),
+            ((self.mm_per_pixel_x is None) == (self.mm_per_pixel_y is None),
+             "set both calibration.mm_per_pixel_x and mm_per_pixel_y, or neither"),
+            (_is_number(self.origin_x_px) and _is_number(self.origin_y_px),
+             "calibration.origin_x_px/origin_y_px must be numbers"),
+        ])
+
+    @property
+    def calibrated(self) -> bool:
+        return self.mm_per_pixel_x is not None
+
+    def pixel_to_mm(self, x_px: float, y_px: float) -> tuple[float, float]:
+        if not self.calibrated:
+            raise ValueError("calibration.mm_per_pixel_x/y are not set in configs/config.json")
+        return (
+            (x_px - self.origin_x_px) * self.mm_per_pixel_x,
+            (y_px - self.origin_y_px) * self.mm_per_pixel_y,
+        )
+
+
+@dataclass(frozen=True)
+class DetectorConfig:
+    """Tunable parameters of screw_hole_detector. Fractions are of the image's
+    short side; ring_* fractions are of the gold-ring radius."""
+
+    # At most this many holes are returned; fewer is normal (screw already in).
+    max_holes: int = 2
+    # Candidate search on the downscaled Lab b image.
+    working_width: int = 1100
+    min_radius_fraction: float = 0.085
+    max_radius_fraction: float = 0.20
+    # Gold inner edge: the result for white parts, the search region for black parts.
+    gold_b_threshold: float = 130
+    gold_min_contrast: float = 5
+    gold_min_axis_ratio: float = 0.8
+    # Granular silver ring (black parts only).
+    ring_search_min: float = 0.45
+    ring_search_max: float = 0.88
+    ring_min_contrast_ratio: float = 2.0
+    ring_min_contrast: float = 4.0
+    ring_edge_threshold: float = 0.3
+    ring_min_axis_ratio: float = 0.9
+    ring_max_center_offset: float = 0.15
+    # Final acceptance of each fitted edge.
+    min_coverage: float = 0.60
+    max_residual_px: float = 5.0
+
+    def __post_init__(self) -> None:
+        _require([
+            (_is_int(self.max_holes) and 1 <= self.max_holes <= 2,
+             "max_holes must be 1 or 2 (VisionResult has 2 Pose slots)"),
+            (_is_int(self.working_width) and self.working_width >= 32,
+             "working_width must be an integer >= 32"),
+            (0 < self.min_radius_fraction < self.max_radius_fraction < 0.5,
+             "need 0 < min_radius_fraction < max_radius_fraction < 0.5"),
+            (0 < self.gold_b_threshold < 255, "gold_b_threshold must be in 0..255"),
+            (self.gold_min_contrast >= 0, "gold_min_contrast must be >= 0"),
+            (0 < self.gold_min_axis_ratio <= 1, "gold_min_axis_ratio must be in (0, 1]"),
+            (0 < self.ring_search_min < self.ring_search_max < 1,
+             "need 0 < ring_search_min < ring_search_max < 1"),
+            (self.ring_min_contrast_ratio >= 1, "ring_min_contrast_ratio must be >= 1"),
+            (self.ring_min_contrast >= 0, "ring_min_contrast must be >= 0"),
+            (0 < self.ring_edge_threshold < 1, "ring_edge_threshold must be in (0, 1)"),
+            (0 < self.ring_min_axis_ratio <= 1, "ring_min_axis_ratio must be in (0, 1]"),
+            (self.ring_max_center_offset > 0, "ring_max_center_offset must be > 0"),
+            (0 < self.min_coverage <= 1, "min_coverage must be in (0, 1]"),
+            (self.max_residual_px > 0, "max_residual_px must be > 0"),
+        ])
+
+
+@dataclass(frozen=True)
+class VisionConfig:
+    plc: PlcConfig = field(default_factory=PlcConfig)
+    calibration: Calibration = field(default_factory=Calibration)
+    detector: DetectorConfig = field(default_factory=DetectorConfig)
+
+
+_SECTIONS = {"plc": PlcConfig, "calibration": Calibration, "detector": DetectorConfig}
+
+
+def load_config(path: str | Path = CONFIG_PATH) -> VisionConfig:
+    config_path = Path(path)
+    # utf-8-sig: Windows Notepad may save the file with a BOM.
+    with config_path.open("r", encoding="utf-8-sig") as file:
+        data = json.load(file)
+    if not isinstance(data, dict):
+        raise ValueError(f"{config_path} must contain a JSON object")
+    unknown = sorted(set(data) - set(_SECTIONS))
+    if unknown:
+        raise ValueError(f"{config_path}: unknown sections {unknown}")
+
+    sections = {}
+    for name, cls in _SECTIONS.items():
+        raw = data.get(name, {})
+        if not isinstance(raw, dict):
+            raise ValueError(f"{config_path}: {name} must be a JSON object")
+        unknown = sorted(set(raw) - set(cls.__dataclass_fields__))
+        if unknown:
+            raise ValueError(f"{config_path}: unknown keys in {name}: {unknown}")
+        try:
+            sections[name] = cls(**raw)
+        except TypeError as exc:  # e.g. a number written as a string
+            raise ValueError(f"{config_path}: invalid value in {name}: {exc}") from exc
+    return VisionConfig(**sections)

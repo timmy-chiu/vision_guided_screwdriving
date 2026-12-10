@@ -31,6 +31,7 @@ from opcua_io import (
     commit_result,
     to_plc_int,
 )
+from vision_config import DEFAULT_POSITION_UNIT_MM
 
 LOGGER = logging.getLogger("vision_cycle")
 
@@ -86,10 +87,14 @@ class VisionCycle:
         client: OpcUaClient,
         provider: PoseProvider,
         *,
+        unit_mm: float = DEFAULT_POSITION_UNIT_MM,
         heartbeat_interval_seconds: float = 1.0,
     ) -> None:
+        """unit_mm: Pose X/Y are written as INT counts of this many mm
+        (plc.position_unit_mm in configs/config.json)."""
         self.client = client
         self.provider = provider
+        self.unit_mm = unit_mm
         self.heartbeat = Heartbeat(client, heartbeat_interval_seconds)
         self.cycle_count = 0
         self.pending: CycleResult | None = None
@@ -147,7 +152,7 @@ class VisionCycle:
                 )
             for x, y in poses:
                 try:
-                    to_plc_int(x), to_plc_int(y)
+                    to_plc_int(x, self.unit_mm), to_plc_int(y, self.unit_mm)
                 except ValueError as exc:
                     raise VisionFailure(str(exc), ErrorCode.INTERNAL) from exc
         except Exception as exc:  # noqa: BLE001 - one bad cycle must not stop the line
@@ -165,7 +170,12 @@ class VisionCycle:
         return CycleResult(error_code=ErrorCode.INTERNAL), EquipmentStatus.RUNNING
 
     def _commit(self, result: CycleResult) -> None:
-        commit_result(self.client, poses_mm=result.poses_mm, error_code=result.error_code)
+        commit_result(
+            self.client,
+            poses_mm=result.poses_mm,
+            error_code=result.error_code,
+            unit_mm=self.unit_mm,
+        )
         self.pending = None
         LOGGER.info(
             "committed Valid=True PoseCount=%s ErrorCode=%s",

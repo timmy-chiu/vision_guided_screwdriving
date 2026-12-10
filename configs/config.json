@@ -1,0 +1,29 @@
+{
+  "plc": {
+    "position_unit_mm": 0.001
+  },
+  "calibration": {
+    "mm_per_pixel_x": 0.0044,
+    "mm_per_pixel_y": 0.0044,
+    "origin_x_px": 0.0,
+    "origin_y_px": 0.0
+  },
+  "detector": {
+    "max_holes": 2,
+    "working_width": 1100,
+    "min_radius_fraction": 0.085,
+    "max_radius_fraction": 0.20,
+    "gold_b_threshold": 130,
+    "gold_min_contrast": 5,
+    "gold_min_axis_ratio": 0.8,
+    "ring_search_min": 0.45,
+    "ring_search_max": 0.88,
+    "ring_min_contrast_ratio": 2.0,
+    "ring_min_contrast": 4.0,
+    "ring_edge_threshold": 0.3,
+    "ring_min_axis_ratio": 0.9,
+    "ring_max_center_offset": 0.15,
+    "min_coverage": 0.60,
+    "max_residual_px": 5.0
+  }
+}

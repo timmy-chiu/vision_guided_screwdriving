@@ -218,11 +218,20 @@ class OpcUaClient:
         return self._nodes[normalized]
 
 
-def to_plc_int(value: float) -> int:
-    """Round half away from zero to a PLC INT, rejecting out-of-range values."""
-    result = int(Decimal(str(value)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+def to_plc_int(value_mm: float, unit_mm: float) -> int:
+    """mm -> PLC INT count of unit_mm (unit 0.001: 0.002 mm -> 2).
+
+    Decimal arithmetic avoids float error (float 1.0005 / 0.001 is 1000.4999...;
+    Decimal gives 1000.5, then 1001).
+    Rounds half away from zero and rejects values outside the INT range.
+    """
+    count = Decimal(str(value_mm)) / Decimal(str(unit_mm))
+    result = int(count.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
     if not INT16_MIN <= result <= INT16_MAX:
-        raise ValueError(f"{value} is outside the PLC INT range")
+        raise ValueError(
+            f"{value_mm} mm is outside the PLC INT range "
+            f"({INT16_MIN}..{INT16_MAX} x {unit_mm} mm)"
+        )
     return result
 
 
@@ -231,19 +240,21 @@ def commit_result(
     *,
     poses_mm: Sequence[tuple[float, float]] = (),
     error_code: int = 0,
+    unit_mm: float,
 ) -> None:
     """Write one VisionResult; Valid=True is written last as the "done" signal.
 
     Valid means processing finished, not that holes were found: error_code 0
     needs 1..MAX_POSES poses, any other code carries none. poses_mm are (X, Y)
-    in millimetres, as the PLC expects; unused pose slots are cleared to 0.
+    in millimetres; each is written as an INT count of unit_mm (0.001 mm in
+    configs/config.json). Unused pose slots are cleared to 0.
     The PLC clears Valid after reading.
     """
     if error_code == 0 and not 1 <= len(poses_mm) <= MAX_POSES:
         raise ValueError(f"error_code 0 needs 1..{MAX_POSES} poses")
     if error_code != 0 and poses_mm:
         raise ValueError("a failed result must not carry poses")
-    slots = [(to_plc_int(x), to_plc_int(y)) for x, y in poses_mm]
+    slots = [(to_plc_int(x, unit_mm), to_plc_int(y, unit_mm)) for x, y in poses_mm]
 
     with client.lock:
         _write_result_fields(client, slots, error_code)
