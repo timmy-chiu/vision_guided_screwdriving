@@ -103,6 +103,14 @@ python opcua_io.py --write ccd_trigger 1      # 手動觸發一次拍照
 python flow_test_runner.py                    # Ctrl+C 結束，結束時寫 CCD_Equipment_status=0
 ```
 
+### 開機自動執行
+
+- `start_vision.bat`：執行 `ENTRY` 指定的程式，程式結束或當掉時，10 秒後自動重啟。換成正式流程時，只要改這個檔案裡的 `ENTRY=` 那一行。
+- `scripts/install_autostart.bat`：在「啟動」資料夾建立捷徑（登入後自動執行 `start_vision.bat`），並關閉 AC 電源下的睡眠與休眠。不需系統管理員權限。
+- `scripts/uninstall_autostart.bat`：移除啟動捷徑。
+- 日誌寫在 `logs/vision.log`，每天午夜換檔，保留 30 天。
+- 要停止程式，直接關閉主控台視窗。
+
 ## 演算法與適用範圍
 
 定位目標統一為**金色圓環的內側邊界**。黑色工件對應黑色外環與外圍金色材質的交界；白色工件對應暗色孔口與金色孔緣的交界。內側細小反光環不作為定位目標。框線與中心都由指定邊界重新擬合，不直接放大原框線。

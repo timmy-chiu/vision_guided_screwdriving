@@ -16,9 +16,17 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from opcua_io import MAX_POSES, OpcUaClient
-from vision_cycle import ErrorCode, VisionCycle, VisionFailure, setup_logging
+from vision_cycle import (
+    ErrorCode,
+    VisionCycle,
+    VisionFailure,
+    disable_console_quick_edit,
+    setup_logging,
+)
 
-TEST_CONFIG_PATH = Path(__file__).resolve().parent / "configs" / "test_config.json"
+PROJECT_DIR = Path(__file__).resolve().parent
+TEST_CONFIG_PATH = PROJECT_DIR / "configs" / "test_config.json"
+LOG_DIR = PROJECT_DIR / "logs"
 LOGGER = logging.getLogger("flow_test")
 
 
@@ -82,9 +90,11 @@ class FixedPoseProvider:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--config", default=str(TEST_CONFIG_PATH))
+    parser.add_argument("--log-dir", default=str(LOG_DIR), help="daily log files go here")
     args = parser.parse_args()
 
-    setup_logging()
+    setup_logging(args.log_dir)
+    disable_console_quick_edit()
     config = load_test_config(args.config)
     LOGGER.info(
         "fixed poses: pose_count=%s poses=%s (Ctrl+C to stop)",

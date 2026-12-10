@@ -13,10 +13,13 @@ fixed-pose test runner and the real camera + detector share the same flow.
 from __future__ import annotations
 
 import logging
+import sys
 import threading
 import time
 from dataclasses import dataclass
 from enum import IntEnum
+from logging.handlers import TimedRotatingFileHandler
+from pathlib import Path
 from typing import Any, Protocol, Sequence
 
 from opcua_io import (
@@ -245,12 +248,40 @@ class VisionCycle:
             LOGGER.debug("disconnect error ignored: %s", exc)
 
 
-def setup_logging() -> None:
+def setup_logging(log_dir: str | Path | None = None, keep_days: int = 30) -> None:
+    """Log to the console and, with log_dir, to a file rotated at midnight."""
+    handlers: list[logging.Handler] = [logging.StreamHandler()]
+    if log_dir is not None:
+        log_path = Path(log_dir)
+        log_path.mkdir(parents=True, exist_ok=True)
+        handlers.append(TimedRotatingFileHandler(
+            log_path / "vision.log", when="midnight", backupCount=keep_days, encoding="utf-8",
+        ))
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s.%(msecs)03d %(levelname)-7s %(name)s: %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
+        handlers=handlers,
     )
     # asyncua logs every endpoint (with full server certificates) at INFO on
     # each connect; keep only its warnings and errors.
     logging.getLogger("asyncua").setLevel(logging.WARNING)
+
+
+def disable_console_quick_edit() -> None:
+    """Stop a mouse click in the Windows console window from pausing the program.
+
+    With QuickEdit on, selecting text in a classic console freezes every write
+    to it, which stalls the PLC loop until someone presses a key.
+    """
+    if sys.platform != "win32":
+        return
+    import ctypes
+
+    kernel32 = ctypes.windll.kernel32
+    std_input = kernel32.GetStdHandle(-10)  # STD_INPUT_HANDLE
+    mode = ctypes.c_uint32()
+    if not kernel32.GetConsoleMode(std_input, ctypes.byref(mode)):
+        return  # no console (e.g. output redirected)
+    enable_quick_edit, enable_extended_flags = 0x0040, 0x0080
+    kernel32.SetConsoleMode(std_input, (mode.value & ~enable_quick_edit) | enable_extended_flags)

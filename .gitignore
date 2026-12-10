@@ -41,3 +41,6 @@ env/
 Thumbs.db
 Desktop.ini
 .DS_Store
+
+# 執行日誌
+logs/
