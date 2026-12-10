@@ -141,7 +141,7 @@ footer{color:var(--mute);font-size:14px}
 <div><b>20 / 20</b><span><code>image/</code> 的 10 張影像（含 1 張人工標註圖）都找到兩孔</span></div>
 <div><b>2.97 px</b><span>黑色工件圓心與人工標註的距離；若用鍍銅邊界則差 11.02 px</span></div>
 <div><b>≤ 1.86 px</b><span>亮度、平移、旋轉、縮放、雜訊擾動下的最大圓心漂移（62 / 62 通過）</span></div>
-<div><b>≈ 2.0 s</b><span>每張 2592 × 1944 影像的平均處理時間（613–2956 ms）</span></div>
+<div><b>≈ 0.1 s</b><span>每張 2592 × 1944 影像的處理時間（77–109 ms）；改成輪廓優先前是 0.55–2.4 s</span></div>
 </div>
 </div></div>
 
@@ -149,7 +149,7 @@ footer{color:var(--mute);font-size:14px}
 <h2>整體流程：先找金色孔緣，黑色工件再找銀環外緣</h2>
 <ol class="flow">
 <li><a href="#lab"><img data-k="W_b" alt=""><b>步驟 1　縮圖與 Lab b</b><span>金色變亮，其他變暗</span></a></li>
-<li><a href="#candidates"><img data-k="W_cands" alt=""><b>步驟 2　候選圓</b><span>Hough 與 Otsu 輪廓各自提案</span></a></li>
+<li><a href="#candidates"><img data-k="W_contours" alt=""><b>步驟 2　候選圓</b><span>Otsu 輪廓；找不齊才用 Hough</span></a></li>
 <li><a href="#polar"><img data-k="W_goldcrop" alt=""><b>步驟 3　極座標展開</b><span>720 條射線 × 每 0.5 px</span></a></li>
 <li><a href="#edge"><img data-k="W_goldzoom" alt=""><b>步驟 4　金環內緣</b><span>第一次進入金色，次像素精修</span></a></li>
 <li><a href="#fit"><img data-k="W_goldfit" alt=""><b>步驟 5　穩健橢圓擬合</b><span>擬合、剔除、重取樣</span></a></li>
@@ -217,9 +217,46 @@ sRGB 去 gamma → 線性 RGB → XYZ（D65 白點 <var>X</var><sub>n</sub>, <va
 </div></section>
 
 <section id="candidates" class="band"><div class="wrap">
-<h2>步驟 2　兩種方法各自提出候選圓，精確位置留給後面</h2>
-<p>這一步只需要「大概在哪、大概多大」。兩種方法互補：Hough 對不完整的圓弧也有反應；Otsu 輪廓在金色區域連成完整一圈時半徑最準。全部候選換回原圖座標 <span class="num">(x / s<sub>x</sub>, y / s<sub>y</sub>, r / s)</span> 後一起進入精修，由步驟 4–6 淘汰錯的。</p>
-<h3>2a　Hough 梯度法</h3>
+<h2>步驟 2　先用輪廓提出候選圓，找不齊才用 Hough</h2>
+<p>這一步只需要「大概在哪、大概多大」，候選換回原圖座標 <span class="num">(x / s<sub>x</sub>, y / s<sub>y</sub>, r / s)</span> 後進入精修，由步驟 4–6 淘汰錯的。主要來源是 Otsu 輪廓：只要幾 ms，金色區域連成一圈時半徑也最準。輪廓候選精修後若湊不齊 <code>hole_count</code> 個孔，才再跑 Hough 補充候選。Hough 對不完整的圓弧也有反應，但每張要 0.4–2.4 s，所以只當備援。</p>
+<h3>2a　Otsu 二值化、閉運算、輪廓擬合（主要來源）</h3>
+<div class="step">
+<div>
+<ol>
+<li><b>Otsu 自動門檻</b>：在 b 的直方圖上找門檻 t，使「金色」與「非金色」兩群的類間變異數最大。<code>mid.bmp</code> 得 t = 134，<code>right_black_3.bmp</code> 得 t = 127；大於 t 的像素為白。</li>
+<li><b>閉運算</b>（先膨脹再侵蝕），結構元素為 15 × 15 橢圓：填掉金色表面的暗縫與反光小洞，讓孔緣連成完整的環，而外輪廓幾乎不變。</li>
+<li><b>找輪廓</b>（<code>RETR_TREE</code>，含內層輪廓，所以金環「中間的洞」也是一個輪廓），每個 ≥ 30 點的輪廓擬合橢圓，三項都通過才成為候選：
+<ul>
+<li>填滿率 = 輪廓面積 / 橢圓面積 &gt; 0.75：排除 C 形、破碎的輪廓</li>
+<li>短軸 / 長軸 &gt; 0.8：排除狹長的反光碎片</li>
+<li>半徑（原圖）在 0.085–0.20 × 影像短邊 = 165–389 px：排除背景小孔</li>
+</ul></li>
+</ol>
+<div class="eq">
+<var>σ</var><sub>B</sub>²(<var>t</var>) = <var>ω</var><sub>0</sub>(<var>t</var>) · <var>ω</var><sub>1</sub>(<var>t</var>) · [<var>μ</var><sub>0</sub>(<var>t</var>) − <var>μ</var><sub>1</sub>(<var>t</var>)]²，取最大的 <var>t</var><br>
+<span class="c">ω：兩群的像素比例；μ：兩群的 b 平均</span><br>
+閉運算 <var>A</var> • <var>K</var> = (<var>A</var> ⊕ <var>K</var>) ⊖ <var>K</var>
+</div>
+<div class="pair">
+<div><div class="fig s" id="histW"><svg></svg></div><p class="note">mid.bmp 的 b 直方圖</p></div>
+<div><div class="fig s" id="histB"><svg></svg></div><p class="note">right_black_3.bmp 的 b 直方圖</p></div>
+</div>
+</div>
+<div class="figs">
+<div class="ba">
+<figure class="shot"><img data-k="W_mask" alt="Otsu 二值化"><figcaption>Otsu 二值化：金環有缺口、雜點</figcaption></figure><span class="arr">→</span>
+<figure class="shot"><img data-k="W_closed" alt="閉運算後"><figcaption>閉運算後：環連成一圈</figcaption></figure>
+</div>
+<figure class="shot"><img data-k="W_contours" alt="輪廓篩選"><figcaption>輪廓篩選，白色細線是通過者的擬合橢圓。</figcaption></figure>
+<p class="legend"><span class="chip c-green">通過 3</span><span class="chip c-red">形狀不符 27</span><span class="chip c-gold">尺寸不符 33</span><span class="chip c-grey">點數 &lt; 30：20</span></p>
+<div class="pair">
+<figure class="shot"><img data-k="W_cands" alt="mid.bmp 全部候選"><figcaption><code>mid.bmp</code> 若連 Hough 一起跑共 35 個候選（青＝Hough 32，洋紅＝輪廓 3）；平常只有洋紅的 3 個</figcaption></figure>
+<figure class="shot"><img data-k="B_contours" alt="黑色工件輪廓"><figcaption><code>right_black_3.bmp</code> 輪廓：通過 2，形狀不符 16（連 Hough 共 56 個候選）</figcaption></figure>
+</div>
+</div>
+</div>
+
+<h3>2b　Hough 梯度法（備援）</h3>
 <div class="step">
 <div>
 <ol>
@@ -260,44 +297,8 @@ minDist = 1944 × 0.085 × 0.42438 × 1.5 = 105.2<br>
 </div>
 </div>
 </div>
-<div class="callout">累加器圖是依 OpenCV 的演算法重現的示意，OpenCV 本身不輸出累加器。兩孔的票確實集中在正確圓心，但 Hough 給的半徑約 375 px，抓到的是外圈而不是內緣（約 210 px），所以這兩個候選在步驟 4 被淘汰。10 張影像的 20 個孔裡，<b>3 個孔由 Hough 候選勝出</b>（都是黑色工件），其餘由輪廓候選勝出；兩種都保留就是為了互補。</div>
+<div class="callout">累加器圖是依 OpenCV 的演算法重現的示意，OpenCV 本身不輸出累加器。兩孔的票確實集中在正確圓心，但 Hough 給的半徑約 375 px，抓到的是外圈而不是內緣（約 210 px），所以這兩個候選在步驟 4 被淘汰；白色工件只靠 Hough 時一個孔都找不到。<b>10 張影像加 60 組擾動影像，輪廓候選都已找齊兩孔，Hough 一次也不需要執行。</b>舊版每張都跑 Hough 時，有 3 個黑色工件的孔由 Hough 候選勝出，但銀環階段會重新置中，最終圓心和只用輪廓候選的結果相差不到 0.001 px。</div>
 
-<h3>2b　Otsu 二值化、閉運算、輪廓擬合</h3>
-<div class="step">
-<div>
-<ol>
-<li><b>Otsu 自動門檻</b>：在 b 的直方圖上找門檻 t，使「金色」與「非金色」兩群的類間變異數最大。<code>mid.bmp</code> 得 t = 134，<code>right_black_3.bmp</code> 得 t = 127；大於 t 的像素為白。</li>
-<li><b>閉運算</b>（先膨脹再侵蝕），結構元素為 15 × 15 橢圓：填掉金色表面的暗縫與反光小洞，讓孔緣連成完整的環，而外輪廓幾乎不變。</li>
-<li><b>找輪廓</b>（<code>RETR_TREE</code>，含內層輪廓，所以金環「中間的洞」也是一個輪廓），每個 ≥ 30 點的輪廓擬合橢圓，三項都通過才成為候選：
-<ul>
-<li>填滿率 = 輪廓面積 / 橢圓面積 &gt; 0.75：排除 C 形、破碎的輪廓</li>
-<li>短軸 / 長軸 &gt; 0.8：排除狹長的反光碎片</li>
-<li>半徑（原圖）在 0.085–0.20 × 影像短邊 = 165–389 px：排除背景小孔</li>
-</ul></li>
-</ol>
-<div class="eq">
-<var>σ</var><sub>B</sub>²(<var>t</var>) = <var>ω</var><sub>0</sub>(<var>t</var>) · <var>ω</var><sub>1</sub>(<var>t</var>) · [<var>μ</var><sub>0</sub>(<var>t</var>) − <var>μ</var><sub>1</sub>(<var>t</var>)]²，取最大的 <var>t</var><br>
-<span class="c">ω：兩群的像素比例；μ：兩群的 b 平均</span><br>
-閉運算 <var>A</var> • <var>K</var> = (<var>A</var> ⊕ <var>K</var>) ⊖ <var>K</var>
-</div>
-<div class="pair">
-<div><div class="fig s" id="histW"><svg></svg></div><p class="note">mid.bmp 的 b 直方圖</p></div>
-<div><div class="fig s" id="histB"><svg></svg></div><p class="note">right_black_3.bmp 的 b 直方圖</p></div>
-</div>
-</div>
-<div class="figs">
-<div class="ba">
-<figure class="shot"><img data-k="W_mask" alt="Otsu 二值化"><figcaption>Otsu 二值化：金環有缺口、雜點</figcaption></figure><span class="arr">→</span>
-<figure class="shot"><img data-k="W_closed" alt="閉運算後"><figcaption>閉運算後：環連成一圈</figcaption></figure>
-</div>
-<figure class="shot"><img data-k="W_contours" alt="輪廓篩選"><figcaption>輪廓篩選，白色細線是通過者的擬合橢圓。</figcaption></figure>
-<p class="legend"><span class="chip c-green">通過 3</span><span class="chip c-red">形狀不符 27</span><span class="chip c-gold">尺寸不符 33</span><span class="chip c-grey">點數 &lt; 30：20</span></p>
-<div class="pair">
-<figure class="shot"><img data-k="W_cands" alt="mid.bmp 全部候選"><figcaption><code>mid.bmp</code> 合併後 35 個候選（青＝Hough 32，洋紅＝輪廓 3）</figcaption></figure>
-<figure class="shot"><img data-k="B_contours" alt="黑色工件輪廓"><figcaption><code>right_black_3.bmp</code> 輪廓：通過 2，形狀不符 16；合併後 56 個候選</figcaption></figure>
-</div>
-</div>
-</div>
 </div></section>
 
 <section id="polar" class="band"><div class="wrap">
@@ -426,6 +427,7 @@ score = 有效圓周比例 × median(邊緣強度) / (1 + 0.1 × RMS)<br>
 </div>
 <div>
 <div class="scroll"><table id="selTable"></table></div>
+<p class="note">下表連 Hough 候選一起列出，用來說明篩選；實際執行時輪廓候選已找齊兩孔，Hough 不會執行。</p>
 <details><summary>全部候選的精修結果（mid.bmp 35 個、right_black_3.bmp 56 個）</summary><div class="scroll"><table id="allCands"></table></div></details>
 </div>
 </div>
@@ -561,7 +563,7 @@ dark_level = 最外側 32 個樣本（16 px，落在黑環上）的中位數<br>
 </div>
 </div></section>
 
-<footer class="band"><div class="wrap"><p>資料來源：<code>screw_hole_detector.py</code>（commit a6cee0d）、<code>results/detections.json</code>、<code>results/validation.json</code>。</p></div></footer>
+<footer class="band"><div class="wrap"><p>資料來源：<code>screw_hole_detector.py</code>（2026-12-10，輪廓優先、Hough 備援）、<code>results/detections.json</code>、<code>results/validation.json</code>。</p></div></footer>
 
 <div id="lb" hidden><div><img alt=""><p></p></div></div>
 
@@ -780,9 +782,9 @@ document.getElementById('zoomBcap').textContent = `局部放大約 ${DATA.zoomB.
     ['min_coverage', '0.60', '最終保留射線比例下限（兩種邊界都適用）'],
     ['max_residual_px', '5.0 px', '最終 RMS 殘差上限'],
     ['縮圖 b 通道模糊', 'σ = 1.5', '步驟 1'],
-    ['HoughCircles', 'dp 1.2、param1 35、param2 32、minDist 1.5 × r_min', '步驟 2a'],
-    ['閉運算結構元素', '15 × 15 橢圓', '步驟 2b'],
-    ['輪廓篩選', '≥ 30 點、填滿率 > 0.75、軸比 > 0.8', '步驟 2b'],
+    ['閉運算結構元素', '15 × 15 橢圓', '步驟 2a'],
+    ['輪廓篩選', '≥ 30 點、填滿率 > 0.75、軸比 > 0.8', '步驟 2a'],
+    ['hough_param1 / hough_param2', '35 / 32（dp 1.2、minDist 1.5 × r_min）', '步驟 2b，只在輪廓候選找不齊孔時執行'],
     ['金色圖模糊', 'σ = 3（原解析度 b）', '步驟 3'],
     ['射線數 / 徑向步長', '720 條（0.5°）/ 0.5 px', '步驟 3、7、8'],
     ['金環搜尋帶', '0.82–1.18 r', '步驟 3'],
