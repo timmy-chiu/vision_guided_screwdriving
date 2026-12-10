@@ -1,7 +1,9 @@
+import math
 import unittest
 from pathlib import Path
 
 from screw_hole_detector import DetectionError, detect_holes, read_image
+from vision_config import DetectorConfig
 import cv2
 import numpy as np
 
@@ -64,6 +66,12 @@ class DetectorTests(unittest.TestCase):
         image, _ = synthetic_part(count=1)
         with self.assertRaises(DetectionError):
             detect_holes(image)
+
+    def test_hole_count_one(self):
+        image, expected = synthetic_part(count=1)
+        holes = detect_holes(image, DetectorConfig(hole_count=1))
+        self.assertEqual(len(holes), 1)
+        self.assertLess(math.dist((holes[0].x, holes[0].y), expected[0]), 5)
 
     def test_nonmetal_circles_are_rejected(self):
         image, _ = synthetic_part()

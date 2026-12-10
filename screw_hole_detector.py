@@ -18,14 +18,8 @@ if _vendor.is_dir():
 import cv2
 import numpy as np
 
-
-@dataclass(frozen=True)
-class DetectorConfig:
-    min_radius_fraction: float = 0.085
-    max_radius_fraction: float = 0.20
-    working_width: int = 1100
-    min_coverage: float = 0.60
-    max_residual_px: float = 5.0
+from opcua_io import to_plc_int
+from vision_config import CONFIG_PATH, DetectorConfig, VisionConfig, load_config
 
 
 @dataclass(frozen=True)
@@ -78,10 +72,15 @@ def _smooth_polar(polar: np.ndarray) -> np.ndarray:
     return cv2.GaussianBlur(padded, (0, 0), sigmaX=2, sigmaY=3)[12:-12]
 
 
-def _refine_gold_edge(gold: np.ndarray, candidate: np.ndarray) -> Hole | None:
+def _refine_gold_edge(
+    gold: np.ndarray, candidate: np.ndarray, config: DetectorConfig
+) -> Hole | None:
     """Fit the dark-to-gold boundary, never the reflective ring inside it."""
     cx, cy, radius = map(float, candidate)
     initial = np.array((cx, cy))
+    gold_level = config.gold_b_threshold
+    # Early exit while rejecting outliers; never stricter than min_coverage.
+    min_keep = min(0.55, config.min_coverage)
     angles = np.linspace(0, 2 * np.pi, 720, endpoint=False, dtype=np.float32)
     cosine, sine = np.cos(angles), np.sin(angles)
     for _ in range(3):
@@ -93,7 +92,7 @@ def _refine_gold_edge(gold: np.ndarray, candidate: np.ndarray) -> Hole | None:
         gradient = (polar[:, 12:] - polar[:, :-12]) / 6
         # Anchor on the FIRST entry into gold. A later scratch on the golden
         # surface can have a stronger gradient than the actual inner boundary.
-        crossing = np.argmax(polar >= 130, axis=1)
+        crossing = np.argmax(polar >= gold_level, axis=1)
         gradient_radii = radii[6:-6]
         near_crossing = np.abs(gradient_radii[None, :] - radii[crossing, None]) < 8
         ids = np.argmax(np.where(near_crossing, gradient, -np.inf), axis=1)
@@ -122,23 +121,27 @@ def _refine_gold_edge(gold: np.ndarray, candidate: np.ndarray) -> Hole | None:
             cv2.INTER_LINEAR,
         )[0]
         valid = (crossing > 6) & (crossing < polar.shape[1] - 7)
-        valid &= (strength > 0.25) & (outer > 130) & (outer - inner > 5)
+        valid &= (
+            (strength > 0.25)
+            & (outer > gold_level)
+            & (outer - inner > config.gold_min_contrast)
+        )
         valid &= (ids > 2) & (ids < gradient.shape[1] - 3)
         keep = valid.copy()
-        if keep.mean() < 0.55:
+        if keep.mean() < min_keep:
             return None
         for _ in range(5):
             ellipse = cv2.fitEllipse(points[keep].astype(np.float32))
             residuals = np.abs(_ellipse_error(points, ellipse))
             cutoff = max(2.0, min(10.0, float(np.median(residuals[keep])) * 3))
             keep = valid & (residuals < cutoff)
-            if keep.mean() < 0.55:
+            if keep.mean() < min_keep:
                 return None
         ellipse = cv2.fitEllipse(points[keep].astype(np.float32))
         (cx, cy), (d1, d2), angle = ellipse
         radius = (d1 + d2) / 4
     if (
-        min(d1, d2) / max(d1, d2) < 0.8
+        min(d1, d2) / max(d1, d2) < config.gold_min_axis_ratio
         or np.linalg.norm(np.array((cx, cy)) - initial) > radius * 0.18
     ):
         return None
@@ -167,13 +170,18 @@ def _texture_map(image: np.ndarray) -> np.ndarray:
 
 
 def _sample_granular_edge(
-    texture: np.ndarray, cx: float, cy: float, r_min: float, r_max: float
+    texture: np.ndarray,
+    cx: float,
+    cy: float,
+    r_min: float,
+    r_max: float,
+    edge_threshold: float,
 ) -> tuple[np.ndarray, np.ndarray, float, float] | None:
     """Outer edge of the textured ring along 720 rays.
 
     Scans each ray from the smooth dark ring inward and takes the first point
-    whose texture rises above the dark-ring level toward the ring level. Scanning
-    from outside avoids stopping in dark gaps between grains.
+    whose texture rises edge_threshold of the way from the dark-ring level to
+    the ring level. Scanning from outside avoids stopping in dark gaps between grains.
     Returns edge points, per-ray validity, ring level and dark-ring level.
     """
     radii = np.arange(r_min, r_max, 0.5, dtype=np.float32)
@@ -193,9 +201,9 @@ def _sample_granular_edge(
     peak = polar.max(axis=1)
     ring_level = float(np.median(peak))
     dark_level = float(np.median(polar[:, -32:]))
-    # 30% of the way up: the outermost sparse grains still count as ring. The
-    # fitted center moves < 0.5 px between 30% and 50%; only the radius does.
-    threshold = dark_level + (ring_level - dark_level) * 0.3
+    # Default 30% of the way up: the outermost sparse grains still count as ring.
+    # The fitted center moves < 0.5 px between 30% and 50%; only the radius does.
+    threshold = dark_level + (ring_level - dark_level) * edge_threshold
     above = polar >= threshold
     n = polar.shape[1]
     # Index of the first sample below threshold after the outermost "above".
@@ -213,7 +221,7 @@ def _sample_granular_edge(
 
 
 def _refine_granular_ring(
-    texture: np.ndarray, hole: Hole
+    texture: np.ndarray, hole: Hole, config: DetectorConfig
 ) -> tuple[bool, Hole | None]:
     """Black parts: fit the OUTER edge of the granular silver ring.
 
@@ -223,25 +231,32 @@ def _refine_granular_ring(
     """
     gold_radius = (hole.diameter_major + hole.diameter_minor) / 4
     cx, cy = hole.x, hole.y
-    r_min, r_max = gold_radius * 0.45, gold_radius * 0.88
+    r_min = gold_radius * config.ring_search_min
+    r_max = gold_radius * config.ring_search_max
+    min_keep = min(0.5, config.min_coverage)
     for iteration in range(3):
-        sampled = _sample_granular_edge(texture, cx, cy, r_min, r_max)
+        sampled = _sample_granular_edge(
+            texture, cx, cy, r_min, r_max, config.ring_edge_threshold
+        )
         if sampled is None:
             return iteration > 0, None
         points, valid, ring_level, dark_level = sampled
+        # Black vs white part: only black parts have a ring clearly more
+        # textured than the smooth dark ring around it.
         if iteration == 0 and (
-            ring_level < dark_level * 2 or ring_level - dark_level < 4
+            ring_level < dark_level * config.ring_min_contrast_ratio
+            or ring_level - dark_level < config.ring_min_contrast
         ):
             return False, None
         keep = valid.copy()
-        if keep.mean() < 0.5:
+        if keep.mean() < min_keep:
             return True, None
         for _ in range(5):
             ellipse = cv2.fitEllipse(points[keep].astype(np.float32))
             residuals = np.abs(_ellipse_error(points, ellipse))
             cutoff = max(2.0, min(8.0, float(np.median(residuals[keep])) * 3))
             keep = valid & (residuals < cutoff)
-            if keep.mean() < 0.5:
+            if keep.mean() < min_keep:
                 return True, None
         ellipse = cv2.fitEllipse(points[keep].astype(np.float32))
         (cx, cy), (d1, d2), angle = ellipse
@@ -249,9 +264,10 @@ def _refine_granular_ring(
         # Re-center the search on the ring itself, clear of the gold edge.
         r_min, r_max = radius * 0.7, radius * 1.15
     if (
-        min(d1, d2) / max(d1, d2) < 0.9
+        min(d1, d2) / max(d1, d2) < config.ring_min_axis_ratio
         or not 0.55 < radius / gold_radius < 0.9
-        or math.hypot(cx - hole.x, cy - hole.y) > gold_radius * 0.15
+        or math.hypot(cx - hole.x, cy - hole.y)
+        > gold_radius * config.ring_max_center_offset
     ):
         return True, None
     residual = float(np.sqrt(np.mean(_ellipse_error(points[keep], ellipse) ** 2)))
@@ -269,11 +285,13 @@ def _refine_granular_ring(
 
 
 def detect_holes(image: np.ndarray, config: DetectorConfig | None = None) -> list[Hole]:
-    """Return two holes sorted by image x. Raise rather than invent missing holes.
+    """Return config.hole_count holes sorted by image x. Raise rather than
+    invent missing holes.
 
     BGR uint8 input. Origin is upper left, x rightward, y downward. Radius
     bounds are relative to min(image height, image width), never image position.
     Fit residual is edge consistency, NOT measured absolute center accuracy.
+    DetectorConfig validates its own values when constructed.
     """
     config = config or DetectorConfig()
     if (
@@ -285,14 +303,6 @@ def detect_holes(image: np.ndarray, config: DetectorConfig | None = None) -> lis
     ):
         raise ValueError("Expected a nonempty BGR uint8 image")
     h, w = image.shape[:2]
-    if not 0 < config.min_radius_fraction < config.max_radius_fraction < 0.5:
-        raise ValueError("Invalid radius fractions")
-    if (
-        config.working_width < 32
-        or not 0 < config.min_coverage <= 1
-        or config.max_residual_px <= 0
-    ):
-        raise ValueError("Invalid working width or quality thresholds")
     scale = min(1.0, config.working_width / w)
     small = cv2.resize(
         image, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_AREA
@@ -308,8 +318,8 @@ def detect_holes(image: np.ndarray, config: DetectorConfig | None = None) -> lis
         cv2.HOUGH_GRADIENT,
         dp=1.2,
         minDist=min(h, w) * config.min_radius_fraction * scale * 1.5,
-        param1=35,
-        param2=32,
+        param1=config.hough_param1,
+        param2=config.hough_param2,
         minRadius=round(min(h, w) * config.min_radius_fraction * scale),
         maxRadius=round(min(h, w) * config.max_radius_fraction * scale),
     )
@@ -347,7 +357,7 @@ def detect_holes(image: np.ndarray, config: DetectorConfig | None = None) -> lis
     )
     found = []
     for candidate in candidates:
-        hole = _refine_gold_edge(gold, candidate)
+        hole = _refine_gold_edge(gold, candidate, config)
         if (
             hole
             and hole.edge_coverage >= config.min_coverage
@@ -363,14 +373,16 @@ def detect_holes(image: np.ndarray, config: DetectorConfig | None = None) -> lis
             for other in selected
         ):
             selected.append(hole)
-        if len(selected) == 2:
+        if len(selected) == config.hole_count:
             break
-    if len(selected) != 2:
-        raise DetectionError(f"Expected 2 reliable holes, found {len(selected)}")
+    if len(selected) != config.hole_count:
+        raise DetectionError(
+            f"Expected {config.hole_count} reliable holes, found {len(selected)}"
+        )
     texture = _texture_map(image)
     refined = []
     for hole in selected:
-        ring_present, ring_hole = _refine_granular_ring(texture, hole)
+        ring_present, ring_hole = _refine_granular_ring(texture, hole, config)
         if not ring_present:
             refined.append(hole)
         elif (
@@ -386,6 +398,20 @@ def detect_holes(image: np.ndarray, config: DetectorConfig | None = None) -> lis
         else:
             refined.append(ring_hole)
     return sorted(refined, key=lambda hole: hole.x)
+
+
+def robot_values(hole: Hole, config: VisionConfig) -> dict[str, float | int]:
+    """x_mm/y_mm and the INT values the PLC would receive; empty until calibrated."""
+    if not config.calibration.calibrated:
+        return {}
+    x_mm, y_mm = config.calibration.pixel_to_mm(hole.x, hole.y)
+    unit_mm = config.plc.position_unit_mm
+    return {
+        "x_mm": round(x_mm, 4),
+        "y_mm": round(y_mm, 4),
+        "x_plc": to_plc_int(x_mm, unit_mm),
+        "y_plc": to_plc_int(y_mm, unit_mm),
+    }
 
 
 def annotate(image: np.ndarray, holes: list[Hole]) -> np.ndarray:
@@ -452,15 +478,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", nargs="?", type=Path, default=Path("image"))
     parser.add_argument("--output", type=Path, default=Path("results"))
-    parser.add_argument("--min-radius-fraction", type=float, default=0.085)
-    parser.add_argument("--max-radius-fraction", type=float, default=0.20)
+    parser.add_argument("--config", type=Path, default=CONFIG_PATH)
     args = parser.parse_args()
     if not args.input.exists():
         parser.error(f"Input does not exist: {args.input}")
-    config = DetectorConfig(
-        min_radius_fraction=args.min_radius_fraction,
-        max_radius_fraction=args.max_radius_fraction,
-    )
+    try:
+        config = load_config(args.config)
+    except (OSError, ValueError) as exc:
+        parser.error(f"Invalid config: {exc}")
     paths = (
         [args.input]
         if args.input.is_file()
@@ -478,8 +503,10 @@ def main() -> int:
         start = time.perf_counter()
         try:
             image = read_image(path)
-            holes = detect_holes(image, config)
+            holes = detect_holes(image, config.detector)
             elapsed = (time.perf_counter() - start) * 1000
+            # Raises ValueError when a value exceeds the PLC INT range.
+            entries = [asdict(hole) | robot_values(hole, config) for hole in holes]
             write_image(
                 args.output / f"{path.stem}_detected.png", annotate(image, holes)
             )
@@ -488,24 +515,23 @@ def main() -> int:
                     "file": path.name,
                     "status": "ok",
                     "elapsed_ms": round(elapsed, 2),
-                    "holes": [asdict(hole) for hole in holes],
+                    "holes": entries,
                 }
             )
-            for i, hole in enumerate(holes, 1):
-                rows.append({"file": path.name, "hole_id": i, **asdict(hole)})
-            print(
-                path.name,
-                [
-                    (
-                        round(h.x, 2),
-                        round(h.y, 2),
-                        round(h.edge_coverage, 3),
-                        round(h.fit_residual_px, 2),
+            print(f"{path.name} {elapsed:.0f} ms")
+            for i, entry in enumerate(entries, 1):
+                rows.append({"file": path.name, "hole_id": i, **entry})
+                line = (
+                    f"  {i}: px=({entry['x']:.2f}, {entry['y']:.2f})"
+                    f" coverage={entry['edge_coverage']:.3f}"
+                    f" residual={entry['fit_residual_px']:.2f}"
+                )
+                if "x_plc" in entry:
+                    line += (
+                        f" mm=({entry['x_mm']:.4f}, {entry['y_mm']:.4f})"
+                        f" plc=({entry['x_plc']}, {entry['y_plc']})"
                     )
-                    for h in holes
-                ],
-                f"{elapsed:.0f} ms",
-            )
+                print(line)
         except (DetectionError, ValueError, OSError) as exc:
             records.append({"file": path.name, "status": "failed", "error": str(exc)})
             print(f"{path.name}: FAILED: {exc}", file=sys.stderr)
@@ -513,6 +539,11 @@ def main() -> int:
         json.dumps(
             {
                 "coordinate_system": "original pixels; origin top-left; x right; y down",
+                "robot_values": (
+                    "x_mm/y_mm = (pixel - origin_px) * mm_per_pixel; "
+                    "x_plc/y_plc = mm / plc.position_unit_mm, rounded half away "
+                    "from zero; omitted until calibration is set"
+                ),
                 "target_boundary": (
                     "black parts: granular_ring_outer_edge (outer edge of the "
                     "granular silver ring); white parts: gold_inner_edge "
@@ -529,7 +560,16 @@ def main() -> int:
         "w", newline="", encoding="utf-8-sig"
     ) as stream:
         writer = csv.DictWriter(
-            stream, fieldnames=["file", "hole_id", *Hole.__dataclass_fields__]
+            stream,
+            fieldnames=[
+                "file",
+                "hole_id",
+                *Hole.__dataclass_fields__,
+                "x_mm",
+                "y_mm",
+                "x_plc",
+                "y_plc",
+            ],
         )
         writer.writeheader()
         writer.writerows(rows)
