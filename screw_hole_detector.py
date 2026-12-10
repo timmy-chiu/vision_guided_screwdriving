@@ -158,6 +158,116 @@ def _refine_gold_edge(gold: np.ndarray, candidate: np.ndarray) -> Hole | None:
     )
 
 
+def _texture_map(image: np.ndarray) -> np.ndarray:
+    """Local high-frequency energy: high on the granular silver ring, low on
+    the smooth dark ring around it and on the white part's smooth bore."""
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    detail = np.abs(gray - cv2.GaussianBlur(gray, (0, 0), 3))
+    return cv2.GaussianBlur(detail, (0, 0), 4)
+
+
+def _sample_granular_edge(
+    texture: np.ndarray, cx: float, cy: float, r_min: float, r_max: float
+) -> tuple[np.ndarray, np.ndarray, float, float] | None:
+    """Outer edge of the textured ring along 720 rays.
+
+    Scans each ray from the smooth dark ring inward and takes the first point
+    whose texture rises above the dark-ring level toward the ring level. Scanning
+    from outside avoids stopping in dark gaps between grains.
+    Returns edge points, per-ray validity, ring level and dark-ring level.
+    """
+    radii = np.arange(r_min, r_max, 0.5, dtype=np.float32)
+    if len(radii) < 64:
+        return None
+    angles = np.linspace(0, 2 * np.pi, 720, endpoint=False, dtype=np.float32)
+    cosine, sine = np.cos(angles), np.sin(angles)
+    polar = cv2.remap(
+        texture,
+        cx + cosine[:, None] * radii,
+        cy + sine[:, None] * radii,
+        cv2.INTER_LINEAR,
+    )
+    # Smooth along the angle only; radial blur would move the edge.
+    polar = np.pad(polar, ((6, 6), (0, 0)), mode="wrap")
+    polar = cv2.GaussianBlur(polar, (0, 0), sigmaX=0.1, sigmaY=2)[6:-6]
+    peak = polar.max(axis=1)
+    ring_level = float(np.median(peak))
+    dark_level = float(np.median(polar[:, -32:]))
+    # 30% of the way up: the outermost sparse grains still count as ring. The
+    # fitted center moves < 0.5 px between 30% and 50%; only the radius does.
+    threshold = dark_level + (ring_level - dark_level) * 0.3
+    above = polar >= threshold
+    n = polar.shape[1]
+    # Index of the first sample below threshold after the outermost "above".
+    first_below = n - np.argmax(above[:, ::-1], axis=1)
+    valid = above.any(axis=1) & (first_below < n - 8) & (peak > threshold * 1.4)
+    index = np.clip(first_below, 1, n - 1)
+    rows = np.arange(len(angles))
+    inside, outside = polar[rows, index - 1], polar[rows, index]
+    fraction = np.clip(
+        (inside - threshold) / np.maximum(inside - outside, 1e-6), 0, 1
+    )
+    edge_radius = radii[index - 1] + fraction * 0.5
+    points = np.column_stack((cx + cosine * edge_radius, cy + sine * edge_radius))
+    return points, valid, ring_level, dark_level
+
+
+def _refine_granular_ring(
+    texture: np.ndarray, hole: Hole
+) -> tuple[bool, Hole | None]:
+    """Black parts: fit the OUTER edge of the granular silver ring.
+
+    The outer copper plating of black parts is not reliably round, so its
+    gold boundary only gives the search region. Returns (ring_present, hole);
+    white parts have no granular ring and return (False, None).
+    """
+    gold_radius = (hole.diameter_major + hole.diameter_minor) / 4
+    cx, cy = hole.x, hole.y
+    r_min, r_max = gold_radius * 0.45, gold_radius * 0.88
+    for iteration in range(3):
+        sampled = _sample_granular_edge(texture, cx, cy, r_min, r_max)
+        if sampled is None:
+            return iteration > 0, None
+        points, valid, ring_level, dark_level = sampled
+        if iteration == 0 and (
+            ring_level < dark_level * 2 or ring_level - dark_level < 4
+        ):
+            return False, None
+        keep = valid.copy()
+        if keep.mean() < 0.5:
+            return True, None
+        for _ in range(5):
+            ellipse = cv2.fitEllipse(points[keep].astype(np.float32))
+            residuals = np.abs(_ellipse_error(points, ellipse))
+            cutoff = max(2.0, min(8.0, float(np.median(residuals[keep])) * 3))
+            keep = valid & (residuals < cutoff)
+            if keep.mean() < 0.5:
+                return True, None
+        ellipse = cv2.fitEllipse(points[keep].astype(np.float32))
+        (cx, cy), (d1, d2), angle = ellipse
+        radius = (d1 + d2) / 4
+        # Re-center the search on the ring itself, clear of the gold edge.
+        r_min, r_max = radius * 0.7, radius * 1.15
+    if (
+        min(d1, d2) / max(d1, d2) < 0.9
+        or not 0.55 < radius / gold_radius < 0.9
+        or math.hypot(cx - hole.x, cy - hole.y) > gold_radius * 0.15
+    ):
+        return True, None
+    residual = float(np.sqrt(np.mean(_ellipse_error(points[keep], ellipse) ** 2)))
+    return True, Hole(
+        float(cx),
+        float(cy),
+        float(max(d1, d2)),
+        float(min(d1, d2)),
+        float(angle),
+        float(keep.mean()),
+        residual,
+        hole.score,
+        "granular_ring_outer_edge",
+    )
+
+
 def detect_holes(image: np.ndarray, config: DetectorConfig | None = None) -> list[Hole]:
     """Return two holes sorted by image x. Raise rather than invent missing holes.
 
@@ -257,7 +367,25 @@ def detect_holes(image: np.ndarray, config: DetectorConfig | None = None) -> lis
             break
     if len(selected) != 2:
         raise DetectionError(f"Expected 2 reliable holes, found {len(selected)}")
-    return sorted(selected, key=lambda hole: hole.x)
+    texture = _texture_map(image)
+    refined = []
+    for hole in selected:
+        ring_present, ring_hole = _refine_granular_ring(texture, hole)
+        if not ring_present:
+            refined.append(hole)
+        elif (
+            ring_hole is None
+            or ring_hole.edge_coverage < config.min_coverage
+            or ring_hole.fit_residual_px > config.max_residual_px
+        ):
+            # Falling back to the non-round plating edge would be off by
+            # 10-20 px, so report failure instead.
+            raise DetectionError(
+                f"Granular ring near ({hole.x:.0f}, {hole.y:.0f}) found but not fitted reliably"
+            )
+        else:
+            refined.append(ring_hole)
+    return sorted(refined, key=lambda hole: hole.x)
 
 
 def annotate(image: np.ndarray, holes: list[Hole]) -> np.ndarray:
@@ -385,7 +513,11 @@ def main() -> int:
         json.dumps(
             {
                 "coordinate_system": "original pixels; origin top-left; x right; y down",
-                "target_boundary": "gold_inner_edge: dark-to-gold interface",
+                "target_boundary": (
+                    "black parts: granular_ring_outer_edge (outer edge of the "
+                    "granular silver ring); white parts: gold_inner_edge "
+                    "(dark-to-gold interface)"
+                ),
                 "config": asdict(config),
                 "images": records,
             },
