@@ -284,6 +284,96 @@ def _refine_granular_ring(
     )
 
 
+def _contour_candidates(
+    lab_small: np.ndarray,
+    min_side: int,
+    scale: float,
+    sx: float,
+    sy: float,
+    config: DetectorConfig,
+) -> list[np.ndarray]:
+    """(x, y, r) in original pixels from round, filled Otsu regions of the
+    downscaled chroma; thin reflection fragments are rejected."""
+    _, mask = cv2.threshold(lab_small, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    mask = cv2.morphologyEx(
+        mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+    )
+    contours, _ = cv2.findContours(mask, cv2.RETR_TREE, cv2.CHAIN_APPROX_NONE)
+    candidates = []
+    for contour in contours:
+        if len(contour) < 30:
+            continue
+        (cx, cy), (d1, d2), _ = cv2.fitEllipse(contour)
+        r = (d1 + d2) / 4 / scale
+        ellipse_area = math.pi * d1 * d2 / 4
+        if (
+            ellipse_area > 0
+            and cv2.contourArea(contour) / ellipse_area > 0.75
+            and min(d1, d2) / max(d1, d2) > 0.8
+            and min_side * config.min_radius_fraction
+            < r
+            < min_side * config.max_radius_fraction
+        ):
+            candidates.append(np.array((cx / sx, cy / sy, r)))
+    return candidates
+
+
+def _hough_candidates(
+    lab_small: np.ndarray,
+    min_side: int,
+    scale: float,
+    sx: float,
+    sy: float,
+    config: DetectorConfig,
+) -> list[np.ndarray]:
+    """(x, y, r) in original pixels from HOUGH_GRADIENT on the downscaled chroma."""
+    # Stretch chroma for the coarse Hough proposal only; refine in original Lab.
+    color_edges = cv2.normalize(lab_small, None, 0, 255, cv2.NORM_MINMAX)
+    circles = cv2.HoughCircles(
+        color_edges,
+        cv2.HOUGH_GRADIENT,
+        dp=1.2,
+        minDist=min_side * config.min_radius_fraction * scale * 1.5,
+        param1=config.hough_param1,
+        param2=config.hough_param2,
+        minRadius=round(min_side * config.min_radius_fraction * scale),
+        maxRadius=round(min_side * config.max_radius_fraction * scale),
+    )
+    if circles is None:
+        return []
+    return [circle / np.array((sx, sy, (sx + sy) / 2)) for circle in circles[0]]
+
+
+def _refine_candidates(
+    gold: np.ndarray, candidates: list[np.ndarray], config: DetectorConfig
+) -> list[Hole]:
+    found = []
+    for candidate in candidates:
+        hole = _refine_gold_edge(gold, candidate, config)
+        if (
+            hole
+            and hole.edge_coverage >= config.min_coverage
+            and hole.fit_residual_px <= config.max_residual_px
+        ):
+            found.append(hole)
+    return found
+
+
+def _select_holes(found: list[Hole], count: int) -> list[Hole]:
+    """Best-scoring holes first, skipping refits of a hole already selected."""
+    selected = []
+    for hole in sorted(found, key=lambda hole: hole.score, reverse=True):
+        if all(
+            math.hypot(hole.x - other.x, hole.y - other.y)
+            > (hole.diameter_major + other.diameter_major) * 0.55
+            for other in selected
+        ):
+            selected.append(hole)
+        if len(selected) == count:
+            break
+    return selected
+
+
 def detect_holes(image: np.ndarray, config: DetectorConfig | None = None) -> list[Hole]:
     """Return config.hole_count holes sorted by image x. Raise rather than
     invent missing holes.
@@ -311,70 +401,22 @@ def detect_holes(image: np.ndarray, config: DetectorConfig | None = None) -> lis
     lab_small = cv2.GaussianBlur(
         cv2.cvtColor(small, cv2.COLOR_BGR2LAB)[:, :, 2], (0, 0), 1.5
     )
-    # Stretch chroma for the coarse Hough proposal only; refine in original Lab.
-    color_edges = cv2.normalize(lab_small, None, 0, 255, cv2.NORM_MINMAX)
-    circles = cv2.HoughCircles(
-        color_edges,
-        cv2.HOUGH_GRADIENT,
-        dp=1.2,
-        minDist=min(h, w) * config.min_radius_fraction * scale * 1.5,
-        param1=config.hough_param1,
-        param2=config.hough_param2,
-        minRadius=round(min(h, w) * config.min_radius_fraction * scale),
-        maxRadius=round(min(h, w) * config.max_radius_fraction * scale),
-    )
-    candidates = (
-        []
-        if circles is None
-        else [circle / np.array((sx, sy, (sx + sy) / 2)) for circle in circles[0]]
-    )
-    _, mask = cv2.threshold(lab_small, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    mask = cv2.morphologyEx(
-        mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
-    )
-    contours, _ = cv2.findContours(mask, cv2.RETR_TREE, cv2.CHAIN_APPROX_NONE)
-    for contour in contours:
-        if len(contour) < 30:
-            continue
-        (cx, cy), (d1, d2), _ = cv2.fitEllipse(contour)
-        r = (d1 + d2) / 4 / scale
-        ellipse_area = math.pi * d1 * d2 / 4
-        if (
-            ellipse_area > 0
-            and cv2.contourArea(contour) / ellipse_area > 0.75
-            and min(d1, d2) / max(d1, d2) > 0.8
-        ):
-            if (
-                min(h, w) * config.min_radius_fraction
-                < r
-                < min(h, w) * config.max_radius_fraction
-            ):
-                candidates.append(np.array((cx / sx, cy / sy, r)))
-    if not candidates:
-        raise DetectionError("No circular hole candidates")
     gold = cv2.GaussianBlur(
         cv2.cvtColor(image, cv2.COLOR_BGR2LAB)[:, :, 2].astype(np.float32), (0, 0), 3
     )
-    found = []
-    for candidate in candidates:
-        hole = _refine_gold_edge(gold, candidate, config)
-        if (
-            hole
-            and hole.edge_coverage >= config.min_coverage
-            and hole.fit_residual_px <= config.max_residual_px
-        ):
-            found.append(hole)
-    found.sort(key=lambda hole: hole.score, reverse=True)
-    selected = []
-    for hole in found:
-        if all(
-            math.hypot(hole.x - other.x, hole.y - other.y)
-            > (hole.diameter_major + other.diameter_major) * 0.55
-            for other in selected
-        ):
-            selected.append(hole)
-        if len(selected) == config.hole_count:
-            break
+    # Contour proposals cost a few ms and found every hole in the samples.
+    # Hough costs 0.4-2.4 s (textured black parts give many edges), so it
+    # only runs when the contours do not yield enough reliable holes.
+    candidates = _contour_candidates(lab_small, min(h, w), scale, sx, sy, config)
+    found = _refine_candidates(gold, candidates, config)
+    selected = _select_holes(found, config.hole_count)
+    if len(selected) < config.hole_count:
+        extra = _hough_candidates(lab_small, min(h, w), scale, sx, sy, config)
+        candidates += extra
+        found += _refine_candidates(gold, extra, config)
+        selected = _select_holes(found, config.hole_count)
+    if not candidates:
+        raise DetectionError("No circular hole candidates")
     if len(selected) != config.hole_count:
         raise DetectionError(
             f"Expected {config.hole_count} reliable holes, found {len(selected)}"

@@ -1,7 +1,9 @@
 import math
 import unittest
 from pathlib import Path
+from unittest import mock
 
+import screw_hole_detector
 from screw_hole_detector import DetectionError, detect_holes, read_image
 from vision_config import DetectorConfig
 import cv2
@@ -61,6 +63,32 @@ class DetectorTests(unittest.TestCase):
                     self.assertLess(
                         abs(hole.diameter_minor - expected_size[1]), size_tolerance
                     )
+
+    def test_hough_skipped_when_contours_suffice(self):
+        image, _ = synthetic_part()
+        with mock.patch.object(
+            screw_hole_detector,
+            "_hough_candidates",
+            wraps=screw_hole_detector._hough_candidates,
+        ) as hough:
+            detect_holes(image)
+        hough.assert_not_called()
+
+    def test_hough_fallback_when_contours_fail(self):
+        # Hough alone finds the black part; on the white part it locks onto
+        # the outer plating radius, which is why contours go first.
+        image, expected = synthetic_part(dark=True)
+        with mock.patch.object(
+            screw_hole_detector, "_contour_candidates", return_value=[]
+        ), mock.patch.object(
+            screw_hole_detector,
+            "_hough_candidates",
+            wraps=screw_hole_detector._hough_candidates,
+        ) as hough:
+            holes = detect_holes(image)
+        hough.assert_called_once()
+        actual = np.array([(hole.x, hole.y) for hole in holes])
+        self.assertLess(float(np.linalg.norm(actual - expected, axis=1).max()), 5)
 
     def test_one_hole_is_rejected(self):
         image, _ = synthetic_part(count=1)
