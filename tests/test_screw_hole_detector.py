@@ -62,16 +62,33 @@ class DetectorTests(unittest.TestCase):
                         abs(hole.diameter_minor - expected_size[1]), size_tolerance
                     )
 
-    def test_one_hole_is_rejected(self):
-        image, _ = synthetic_part(count=1)
-        with self.assertRaises(DetectionError):
-            detect_holes(image)
+    def test_one_open_hole_is_returned(self):
+        # The other hole already holds a screw: one hole is a normal result.
+        for dark in (False, True):
+            with self.subTest(dark=dark):
+                image, expected = synthetic_part(count=1, dark=dark)
+                holes = detect_holes(image)
+                self.assertEqual(len(holes), 1)
+                self.assertLess(math.dist((holes[0].x, holes[0].y), expected[0]), 5)
 
-    def test_hole_count_one(self):
-        image, expected = synthetic_part(count=1)
-        holes = detect_holes(image, DetectorConfig(hole_count=1))
+    def test_screwed_black_hole_is_ignored(self):
+        # A screw head hides the granular ring but leaves the gold plating
+        # edge, which alone looks like a white part's hole.
+        image, expected = synthetic_part(dark=True)
+        screwed = tuple(int(v) for v in expected[1])
+        cv2.ellipse(image, (screwed, (560, 540), 7), (65, 60, 57), -1, cv2.LINE_AA)
+        holes = detect_holes(image)
         self.assertEqual(len(holes), 1)
+        self.assertEqual(holes[0].method, "granular_ring_outer_edge")
         self.assertLess(math.dist((holes[0].x, holes[0].y), expected[0]), 5)
+
+    def test_max_holes_one(self):
+        image, expected = synthetic_part()
+        holes = detect_holes(image, DetectorConfig(max_holes=1))
+        self.assertEqual(len(holes), 1)
+        self.assertLess(
+            min(math.dist((holes[0].x, holes[0].y), center) for center in expected), 5
+        )
 
     def test_nonmetal_circles_are_rejected(self):
         image, _ = synthetic_part()

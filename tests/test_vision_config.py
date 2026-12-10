@@ -17,11 +17,11 @@ class ConfigFileTests(unittest.TestCase):
     def test_project_config_loads(self):
         config = load_config(CONFIG_PATH)
         self.assertGreater(config.plc.position_unit_mm, 0)
-        self.assertIn(config.detector.hole_count, (1, 2))
+        self.assertIn(config.detector.max_holes, (1, 2))
 
     def test_missing_keys_use_defaults(self):
-        config = load_config(self.write({"detector": {"hole_count": 1}}))
-        self.assertEqual(config.detector.hole_count, 1)
+        config = load_config(self.write({"detector": {"max_holes": 1}}))
+        self.assertEqual(config.detector.max_holes, 1)
         self.assertEqual(config.detector.min_radius_fraction, DetectorConfig().min_radius_fraction)
         self.assertEqual(config.plc.position_unit_mm, 0.001)
         self.assertFalse(config.calibration.calibrated)
@@ -34,8 +34,9 @@ class ConfigFileTests(unittest.TestCase):
         for data in (
             {"detectr": {}},
             {"detector": {"min_radius": 0.1}},
-            {"detector": {"hole_count": 3}},
-            {"detector": {"hole_count": 2.0}},
+            {"detector": {"max_holes": 3}},
+            {"detector": {"max_holes": 2.0}},
+            {"detector": {"hole_count": 2}},  # renamed to max_holes
             {"detector": {"min_radius_fraction": 0.3}},
             {"detector": {"gold_b_threshold": "130"}},
             {"detector": {"ring_search_min": 0.9}},

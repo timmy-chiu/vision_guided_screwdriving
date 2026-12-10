@@ -9,7 +9,7 @@
     "origin_y_px": 0.0
   },
   "detector": {
-    "hole_count": 2,
+    "max_holes": 2,
     "working_width": 1100,
     "min_radius_fraction": 0.085,
     "max_radius_fraction": 0.20,

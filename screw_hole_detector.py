@@ -349,8 +349,11 @@ def _select_holes(found: list[Hole], count: int) -> list[Hole]:
 
 
 def detect_holes(image: np.ndarray, config: DetectorConfig | None = None) -> list[Hole]:
-    """Return config.hole_count holes sorted by image x. Raise rather than
-    invent missing holes.
+    """Return every reliable hole found, best first, at most config.max_holes,
+    sorted by image x. A hole that already holds a screw is simply not found,
+    so 1 hole is a normal result. Raise DetectionError when none is found, or
+    when a hole shows a granular ring that cannot be fitted: that hole is open,
+    and dropping it would leave it without a screw.
 
     BGR uint8 input. Origin is upper left, x rightward, y downward. Radius
     bounds are relative to min(image height, image width), never image position.
@@ -385,18 +388,16 @@ def detect_holes(image: np.ndarray, config: DetectorConfig | None = None) -> lis
         cv2.cvtColor(image, cv2.COLOR_BGR2LAB)[:, :, 2].astype(np.float32), (0, 0), 3
     )
     selected = _select_holes(
-        _refine_candidates(gold, candidates, config), config.hole_count
+        _refine_candidates(gold, candidates, config), config.max_holes
     )
-    if len(selected) != config.hole_count:
-        raise DetectionError(
-            f"Expected {config.hole_count} reliable holes, found {len(selected)}"
-        )
+    if not selected:
+        raise DetectionError("No reliable hole found")
     texture = _texture_map(image)
-    refined = []
+    ring_holes, plain_holes = [], []
     for hole in selected:
         ring_present, ring_hole = _refine_granular_ring(texture, hole, config)
         if not ring_present:
-            refined.append(hole)
+            plain_holes.append(hole)
         elif (
             ring_hole is None
             or ring_hole.edge_coverage < config.min_coverage
@@ -408,8 +409,11 @@ def detect_holes(image: np.ndarray, config: DetectorConfig | None = None) -> lis
                 f"Granular ring near ({hole.x:.0f}, {hole.y:.0f}) found but not fitted reliably"
             )
         else:
-            refined.append(ring_hole)
-    return sorted(refined, key=lambda hole: hole.x)
+            ring_holes.append(ring_hole)
+    # Both holes of a part are the same kind, and every open hole of a black
+    # part shows the granular ring. A gold edge without it next to one that
+    # has it is a screw head sitting in the hole, not an open hole.
+    return sorted(ring_holes or plain_holes, key=lambda hole: hole.x)
 
 
 def robot_values(hole: Hole, config: VisionConfig) -> dict[str, float | int]:

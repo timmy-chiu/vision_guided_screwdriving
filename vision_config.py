@@ -86,7 +86,8 @@ class DetectorConfig:
     """Tunable parameters of screw_hole_detector. Fractions are of the image's
     short side; ring_* fractions are of the gold-ring radius."""
 
-    hole_count: int = 2
+    # At most this many holes are returned; fewer is normal (screw already in).
+    max_holes: int = 2
     # Candidate search on the downscaled Lab b image.
     working_width: int = 1100
     min_radius_fraction: float = 0.085
@@ -109,8 +110,8 @@ class DetectorConfig:
 
     def __post_init__(self) -> None:
         _require([
-            (_is_int(self.hole_count) and 1 <= self.hole_count <= 2,
-             "hole_count must be 1 or 2 (VisionResult has 2 Pose slots)"),
+            (_is_int(self.max_holes) and 1 <= self.max_holes <= 2,
+             "max_holes must be 1 or 2 (VisionResult has 2 Pose slots)"),
             (_is_int(self.working_width) and self.working_width >= 32,
              "working_width must be an integer >= 32"),
             (0 < self.min_radius_fraction < self.max_radius_fraction < 0.5,

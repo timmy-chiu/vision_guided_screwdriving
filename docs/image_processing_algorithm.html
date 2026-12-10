@@ -153,7 +153,7 @@ footer{color:var(--mute);font-size:14px}
 <li><a href="#polar"><img data-k="W_goldcrop" alt=""><b>步驟 3　極座標展開</b><span>720 條射線 × 每 0.5 px</span></a></li>
 <li><a href="#edge"><img data-k="W_goldzoom" alt=""><b>步驟 4　金環內緣</b><span>第一次進入金色，次像素精修</span></a></li>
 <li><a href="#fit"><img data-k="W_goldfit" alt=""><b>步驟 5　穩健橢圓擬合</b><span>擬合、剔除、重取樣</span></a></li>
-<li><a href="#select"><img data-k="W_final" alt=""><b>步驟 6　選出兩孔</b><span>覆蓋率、殘差、分數</span></a></li>
+<li><a href="#select"><img data-k="W_final" alt=""><b>步驟 6　選孔（最多 2 個）</b><span>覆蓋率、殘差、分數</span></a></li>
 <li><a href="#texture"><img data-k="B_tex" alt=""><b>步驟 7　紋理判斷</b><span>有沒有顆粒銀環</span></a></li>
 <li class="split"><a href="#ring"><img data-k="B_ringfit" alt=""><em><b style="padding:0">白色工件</b>沒有銀環：輸出步驟 5 的金環內緣圓心</em><em><b style="padding:0">黑色工件：步驟 8</b>由外往內找銀環外緣，重新擬合後輸出</em></a></li>
 </ol>
@@ -168,7 +168,7 @@ footer{color:var(--mute);font-size:14px}
 <div class="step">
 <div>
 <p>輸入是相機的 BGR <code>uint8</code> 影像（範例為 2592 × 1944 的 BMP）。座標原點在左上角，x 向右、y 向下；所有輸出都以<b>原圖像素</b>表示。程式沒有相機標定，所以不直接輸出 mm。</p>
-<p>每張影像預期恰好有兩個主鎖孔。程式不看檔名、也不假設孔的位置，工件種類由影像內容（步驟 7 的紋理）自動判斷：</p>
+<p>每個工件有兩個主鎖孔，其中一孔可能已經鎖上螺絲。程式回傳影像中<b>找到的開孔，最多 2 個</b>（<code>max_holes</code>）；只找到 1 個是正常結果。程式不看檔名、也不假設孔的位置，工件種類由影像內容（步驟 7 的紋理）自動判斷：</p>
 <div class="scroll"><table>
 <thead><tr><th>工件</th><th>由外到內的外觀</th><th>定位的邊界</th><th><code>method</code></th></tr></thead>
 <tbody>
@@ -367,7 +367,7 @@ RMS 殘差 = √( mean(<var>e</var>²) )（只算保留點）
 </div></section>
 
 <section id="select" class="band"><div class="wrap">
-<h2>步驟 6　品質檢核後，依分數選出兩個不重疊的孔</h2>
+<h2>步驟 6　品質檢核後，依分數選出最多兩個不重疊的孔</h2>
 <div class="step">
 <div>
 <p>每個候選精修後要通過全部條件：</p>
@@ -377,7 +377,7 @@ RMS 殘差 = √( mean(<var>e</var>²) )（只算保留點）
 <li>短軸 / 長軸 ≥ 0.8</li>
 <li>擬合圓心離最初的候選圓心 ≤ 0.18 r（避免跑到別的圓上）</li>
 </ul>
-<p>通過的依分數由高到低排序；一個孔若與已選的孔圓心距離 &gt; 0.55 × (D₁ + D₂)（兩者長軸），才算不同的孔。選滿 2 個就停；不足 2 個時拋出 <code>DetectionError</code>，不會補造中心。最後依 x 由左到右編號。</p>
+<p>通過的依分數由高到低排序；一個孔若與已選的孔圓心距離 &gt; 0.55 × (D₁ + D₂)（兩者長軸），才算不同的孔。選滿 <code>max_holes</code>（2）個就停。只通過 1 個是正常結果：已鎖螺絲的孔被螺絲頭蓋住，找不到金環內緣。一個都沒通過才拋出 <code>DetectionError</code>，不會補造中心。最後依 x 由左到右編號。</p>
 <div class="eq">
 score = 有效圓周比例 × median(邊緣強度) / (1 + 0.1 × RMS)<br>
 <span class="c">score 只用來排序，不是正確率或信心機率</span>
@@ -437,7 +437,8 @@ dark_level = 最外側 32 個樣本（16 px，落在黑環上）的中位數<br>
 <li><b>由外往內掃描</b>：每條射線從外側（黑環）往內走，第一個 ≥ 門檻的樣本就是銀環最外側的顆粒，邊界在它和外側下一個樣本之間，以線性內插求次像素位置。由內往外掃會停在顆粒之間的第一條暗縫上；外側的黑環平滑、紋理低，從那裡進來遇到的第一顆就是外緣。</li>
 <li><b>有效射線</b>：射線上有點高於門檻、邊緣離搜尋帶外端 &gt; 8 樣本、射線峰值 &gt; 1.4 × 門檻。</li>
 <li><b>擬合</b>：與步驟 5 相同的剔除迴圈（門檻 clip(3 × 中位數, 2, 8)，保留 ≥ 50%）。之後以銀環自己的圓心與半徑 r 把搜尋帶改為 0.7–1.15 r，再取樣、擬合兩次。</li>
-<li><b>最後檢核</b>：短軸 / 長軸 ≥ 0.9；r / R 在 0.55–0.9 之間；銀環圓心離金環圓心 ≤ 0.15 R；有效圓周 ≥ 0.60、RMS ≤ 5 px。任一不通過就回報失敗，<b>不會</b>退回鍍銅邊界（那會差 10–20 px）。</li>
+<li><b>最後檢核</b>：短軸 / 長軸 ≥ 0.9；r / R 在 0.55–0.9 之間；銀環圓心離金環圓心 ≤ 0.15 R；有效圓周 ≥ 0.60、RMS ≤ 5 px。任一不通過就回報失敗，<b>不會</b>退回鍍銅邊界（那會差 10–20 px）。有銀環就表示孔是開著的，所以也不能當成已鎖螺絲而略過。</li>
+<li><b>同一工件一致</b>：兩孔屬同一種工件，黑色工件的每個開孔都有顆粒銀環。只要有一孔判定有銀環，另一個只有金色邊界、沒有銀環的孔就視為螺絲頭擋住的孔，不回傳。</li>
 </ol>
 <div class="eq">
 門檻 = dark + 0.3 × (ring − dark) = 1.61 + 0.3 × (16.44 − 1.61) = 6.06（第 1 次）<br>
@@ -476,7 +477,7 @@ dark_level = 最外側 32 個樣本（16 px，落在黑環上）的中位數<br>
 </div></section>
 
 <section id="output" class="band"><div class="wrap">
-<h2>輸出：兩個圓心，依 x 由左到右</h2>
+<h2>輸出：1 或 2 個圓心，依 x 由左到右</h2>
 <div class="pair">
 <figure class="shot"><img data-k="W_final" alt="mid.bmp 最終結果"><figcaption><code>mid.bmp</code>：綠＝金環內緣，紅十字＝圓心。</figcaption></figure>
 <figure class="shot"><img data-k="B_final" alt="right_black_3.bmp 最終結果"><figcaption><code>right_black_3.bmp</code>：綠＝銀環外緣，金＝鍍銅邊界（只用於搜尋範圍），紅十字＝圓心。</figcaption></figure>
@@ -485,6 +486,7 @@ dark_level = 最外側 32 個樣本（16 px，落在黑環上）的中位數<br>
 <div class="step">
 <div>
 <ul>
+<li>回傳孔數就是開孔數（1 或 2），PLC 端寫入 <code>PoseCount</code>；一個都找不到時回報錯誤。</li>
 <li><code>x, y</code>：圓心，原圖像素，次像素精度。</li>
 <li><code>diameter_major / minor</code>、<code>angle_deg</code>：擬合橢圓的長短軸與角度（OpenCV 慣例）。紋理模糊會讓銀環外緣略為外擴，直徑可能大幾 px，但外擴各方向一致，不影響圓心。</li>
 <li><code>edge_coverage</code>：最後保留的射線比例。</li>
@@ -499,7 +501,7 @@ dark_level = 最外側 32 個樣本（16 px，落在黑環上）的中位數<br>
 
 <section id="params" class="band"><div class="wrap">
 <h2>參數一覽</h2>
-<p>前四個可在 <code>DetectorConfig</code> 或命令列調整，其餘寫在程式裡。半徑比例以影像短邊為基準，與孔的位置無關。</p>
+<p>英文名稱的參數在 <code>configs/config.json</code> 的 <code>detector</code> 區段調整；金色門檻、銀環判斷與檢核的數值也在那裡（名稱見 README），其餘寫在程式裡。半徑比例以影像短邊為基準，與孔的位置無關。</p>
 <div class="scroll"><table id="paramTable"></table></div>
 </div></section>
 
@@ -509,8 +511,11 @@ dark_level = 最外側 32 個樣本（16 px，落在黑環上）的中位數<br>
 <div>
 <p><code>validate_detector.py</code> 對每張影像做 6 種擾動，比較擾動後的圓心（換算回原圖）與原圖圓心的漂移，門檻 5 px，加上 2 張空白影像必須被拒絕，共 62 項全部通過（<code>results/validation.json</code>）。</p>
 <p>這測的是<b>自我一致性</b>：同一個孔在不同條件下會不會跑掉，不能證明圓心與真實孔位相差多少。絕對誤差目前只有一個參考：黑色工件左孔與手繪標註相差 2.97 px。要正式驗收 5 px 目標，需要人工標註全部孔的中心，再執行 <code>validate_detector.py --labels labels.json</code>。</p>
-<p>目前的前提：每張恰有兩個完整可見的主鎖孔，拍攝倍率與外觀接近範例。孔的大小改變時可調整候選半徑範圍：</p>
-<pre class="eq" style="font-family:var(--mono);font-size:13px">python screw_hole_detector.py image --min-radius-fraction 0.07 --max-radius-fraction 0.22</pre>
+<p>目前的前提：開孔完整可見，拍攝倍率與外觀接近範例。</p>
+<p><b>一孔已鎖螺絲的情況還沒有實拍照片驗證。</b>以塗掉一孔的模擬影像測試：整個金環被蓋住時，只回傳開著的那一孔；白色工件若螺絲頭外圍仍看得到金環，被蓋住的孔會被當成開孔回傳（黑色工件由步驟 8 的一致性檢查排除）。另外，漏偵測的開孔和已鎖螺絲在結果上無法區分，都只是少回傳一孔。</p>
+<p>孔的大小改變時，在 <code>configs/config.json</code> 的 <code>detector</code> 區段調整候選半徑範圍：</p>
+<pre class="eq" style="font-family:var(--mono);font-size:13px">"min_radius_fraction": 0.07,
+"max_radius_fraction": 0.22</pre>
 </div>
 <div>
 <p class="lg"><b>各擾動下的最大圓心漂移</b>（10 張影像中最大者）</p>
@@ -734,6 +739,7 @@ document.getElementById('zoomBcap').textContent = `局部放大約 ${DATA.zoomB.
 // parameters
 {
   const P = [
+    ['max_holes', '2', '每張最多回傳的孔數（1 或 2）；找到較少是正常'],
     ['min_radius_fraction / max_radius_fraction', '0.085 / 0.20', '候選半徑範圍 = 比例 × 影像短邊（1944 → 165–389 px）'],
     ['working_width', '1100 px', '候選搜尋用的縮圖寬度'],
     ['min_coverage', '0.60', '最終保留射線比例下限（兩種邊界都適用）'],
