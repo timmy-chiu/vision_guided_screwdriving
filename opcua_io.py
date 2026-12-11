@@ -12,6 +12,7 @@ import json
 import logging
 import struct
 import threading
+import time
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 from enum import IntEnum
@@ -36,6 +37,11 @@ INT16_MIN, INT16_MAX = -32768, 32767
 # data_type of a node holding the PLC's OPCUA_Pose_typ[] array (X, Y: INT).
 POSE_ARRAY_TYPE = "PoseArray"
 _POSE_STRUCT = struct.Struct("<hh")
+# A read/write slower than this is logged: it shows PLC latency building up
+# before a timeout, which the timeout alone does not.
+SLOW_REQUEST_MS = 500.0
+# How often a latency summary is logged while connected.
+LATENCY_REPORT_INTERVAL_S = 600.0
 
 
 @dataclass(frozen=True)
@@ -44,6 +50,9 @@ class OpcUaConnectionConfig:
     username: str = ""
     password: str = ""
     timeout_seconds: float = 4.0
+    # asyncua probes the server every watchdog interval and gives the probe the
+    # same time to answer; a late answer marks the client disconnected.
+    watchdog_interval_seconds: float = 4.0
 
 
 @dataclass(frozen=True)
@@ -88,17 +97,50 @@ def load_opcua_config(path: str | Path = OPCUA_CONFIG_PATH) -> OpcUaConfig:
         nodes[str(key).lower()] = OpcUaNodeConfig(node_id=node_id, data_type=data_type)
 
     polling = data.get("polling", {})
+    timeout_seconds = float(connection.get("timeout_seconds", 4.0))
     return OpcUaConfig(
         connection=OpcUaConnectionConfig(
             endpoint=endpoint,
             username=str(connection.get("username", "") or ""),
             password=str(connection.get("password", "") or ""),
-            timeout_seconds=float(connection.get("timeout_seconds", 4.0)),
+            timeout_seconds=timeout_seconds,
+            watchdog_interval_seconds=float(
+                connection.get("watchdog_interval_seconds", timeout_seconds)
+            ),
         ),
         polling_interval_ms=int(polling.get("interval_ms", 50)),
         reconnect_interval_ms=int(polling.get("reconnect_interval_ms", 1000)),
         nodes=nodes,
     )
+
+
+class _LatencyStats:
+    """Request latency since the last report, for the periodic summary log."""
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.since = time.monotonic()
+        self.count = 0
+        self.total_ms = 0.0
+        self.max_ms = 0.0
+        self.slow = 0
+
+    def add(self, elapsed_ms: float) -> None:
+        self.count += 1
+        self.total_ms += elapsed_ms
+        self.max_ms = max(self.max_ms, elapsed_ms)
+        if elapsed_ms >= SLOW_REQUEST_MS:
+            self.slow += 1
+
+    def summary(self) -> str:
+        avg = self.total_ms / self.count if self.count else 0.0
+        return (
+            f"{self.count} requests in {time.monotonic() - self.since:.0f} s, "
+            f"avg {avg:.1f} ms, max {self.max_ms:.0f} ms, "
+            f"slow(>={SLOW_REQUEST_MS:.0f} ms) {self.slow}"
+        )
 
 
 class OpcUaClient:
@@ -110,6 +152,8 @@ class OpcUaClient:
         self._nodes: dict[str, Any] = {}
         self._encoding_ids: dict[str, Any] = {}
         self.lock = threading.RLock()
+        self._connected_at = 0.0
+        self._latency = _LatencyStats()
 
     @property
     def connected(self) -> bool:
@@ -124,11 +168,21 @@ class OpcUaClient:
             if self._client is not None:
                 return
             conn = self.config.connection
-            client = Client(conn.endpoint, timeout=conn.timeout_seconds)
+            # asyncua's default watchdog (1 s probe, 1 s timeout) treats one slow
+            # PLC answer as a lost connection: the 2026-12-10 flow test dropped
+            # every few minutes with "Future for request id N is already done",
+            # i.e. the PLC did answer, just after more than 1 s.
+            client = Client(
+                conn.endpoint,
+                timeout=conn.timeout_seconds,
+                watchdog_intervall=conn.watchdog_interval_seconds,
+            )
+            client.aio_obj.connection_lost_callback = self._on_connection_lost
             if conn.username:
                 client.set_user(conn.username)
             if conn.password:
                 client.set_password(conn.password)
+            started = time.perf_counter()
             try:
                 client.connect()
             except Exception:
@@ -142,12 +196,34 @@ class OpcUaClient:
             self._client = client
             self._nodes.clear()
             self._encoding_ids.clear()
+            self._connected_at = time.monotonic()
+            self._latency.reset()
+            LOGGER.info(
+                "session up in %.0f ms (request timeout %.1f s, watchdog %.1f s, "
+                "session timeout %.0f s, channel lifetime %.0f s as revised by the server)",
+                (time.perf_counter() - started) * 1000,
+                conn.timeout_seconds,
+                conn.watchdog_interval_seconds,
+                client.aio_obj.session_timeout / 1000,
+                client.aio_obj.secure_channel_timeout / 1000,
+            )
+
+    async def _on_connection_lost(self, exc: Exception) -> None:
+        """asyncua watchdog gave up on the connection (runs in its event-loop thread)."""
+        LOGGER.warning(
+            "asyncua watchdog lost the connection after %.1f s: %s: %s",
+            time.monotonic() - self._connected_at, type(exc).__name__, exc,
+        )
 
     def disconnect(self) -> None:
         with self.lock:
             client, self._client = self._client, None
             self._nodes.clear()
             if client is not None:
+                LOGGER.info(
+                    "disconnecting after %.1f s connected; latency since last report: %s",
+                    time.monotonic() - self._connected_at, self._latency.summary(),
+                )
                 client.disconnect()
 
     def __enter__(self) -> "OpcUaClient":
@@ -159,7 +235,7 @@ class OpcUaClient:
 
     def read(self, key: str) -> Any:
         with self.lock:
-            value = self._node(key).read_value()
+            value = self._timed("read", key, lambda: self._node(key).read_value())
         if self.config.node(key).data_type == POSE_ARRAY_TYPE:
             return [_POSE_STRUCT.unpack(item.Body) for item in value]
         return value
@@ -181,7 +257,36 @@ class OpcUaClient:
                 variant = ua.Variant(value, variant_type)
             # B&R servers reject writes carrying StatusCode/timestamps
             # (BadWriteNotSupported), so send a value-only DataValue.
-            self._node(key).write_value(ua.DataValue(variant, StatusCode=None))
+            data_value = ua.DataValue(variant, StatusCode=None)
+            self._timed("write", key, lambda: self._node(key).write_value(data_value))
+
+    def _timed(self, op: str, key: str, request: Any) -> Any:
+        """Run one PLC request (caller holds self.lock), logging slow or failed ones."""
+        started = time.perf_counter()
+        try:
+            result = request()
+        except Exception as exc:
+            elapsed_ms = (time.perf_counter() - started) * 1000
+            # ConnectionError here only says the client is already marked
+            # disconnected; the reason was logged when that happened.
+            if not isinstance(exc, ConnectionError):
+                LOGGER.warning(
+                    "%s %s failed after %.0f ms: %s: %s",
+                    op, key, elapsed_ms, type(exc).__name__, exc,
+                )
+            self._record(elapsed_ms)
+            raise
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        if elapsed_ms >= SLOW_REQUEST_MS:
+            LOGGER.warning("slow %s %s: %.0f ms", op, key, elapsed_ms)
+        self._record(elapsed_ms)
+        return result
+
+    def _record(self, elapsed_ms: float) -> None:
+        self._latency.add(elapsed_ms)
+        if time.monotonic() - self._latency.since >= LATENCY_REPORT_INTERVAL_S:
+            LOGGER.info("OPC UA latency: %s", self._latency.summary())
+            self._latency.reset()
 
     def _pose_array_variant(self, key: str, poses: Sequence[tuple[int, int]]) -> Any:
         """Encode (X, Y) pairs as an array of the PLC's Pose struct.

@@ -237,7 +237,11 @@ class VisionCycle:
                     stop.wait(reconnect_s)
                     continue
                 except Exception as exc:  # noqa: BLE001 - reconnect on any OPC UA fault
-                    LOGGER.error("OPC UA error, reconnecting in %.1f s: %s", reconnect_s, exc)
+                    # TimeoutError has an empty message: log the type as well.
+                    LOGGER.error(
+                        "OPC UA error, reconnecting in %.1f s: %s: %s",
+                        reconnect_s, type(exc).__name__, exc,
+                    )
                     self._safe_disconnect()
                     stop.wait(reconnect_s)
                     continue

@@ -107,6 +107,10 @@ Y_mm = (y_px - origin_y_px) × mm_per_pixel_y
 
 兩個狀態點位共用代碼：**0 停止、1 運行、2 復歸、3 異常**。視覺端回報自身狀態：程式連線並初始化時寫 2，就緒後寫 1，正常結束寫 0，相機等硬體異常寫 3；之後一次成功的拍照會恢復為 1。
 
+`connection.timeout_seconds` 是每次讀寫等待 PLC 回應的上限；`connection.watchdog_interval_seconds`（預設同 `timeout_seconds`）是 asyncua 每隔多久探測一次 PLC，探測回應也給同樣的時間。asyncua 預設只給 1 秒，PLC 偶爾回應稍慢就會被判定斷線，因此不要調回 1 秒。
+
+日誌會記錄每次讀寫超過 500 ms 的點位與耗時、斷線原因、每段連線持續多久，並每 10 分鐘彙總一次讀寫延遲，用來判斷 PLC 是否變慢。
+
 ```powershell
 python opcua_io.py --list                     # 列出點位，不連線
 python opcua_io.py --read-all                 # 讀取全部點位

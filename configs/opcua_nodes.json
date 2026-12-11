@@ -3,7 +3,8 @@
     "endpoint": "opc.tcp://192.168.10.1:4840",
     "username": "CHUWEI",
     "password": "53502299",
-    "timeout_seconds": 4.0
+    "timeout_seconds": 4.0,
+    "watchdog_interval_seconds": 4.0
   },
   "polling": {
     "interval_ms": 50,
