@@ -26,6 +26,21 @@ class ConfigFileTests(unittest.TestCase):
         self.assertEqual(config.plc.position_unit_mm, 0.001)
         self.assertFalse(config.calibration.calibrated)
 
+    def test_runner_sections(self):
+        config = load_config(self.write({
+            "plc": {"pose1_side": "top"},
+            "camera": {"serial_number": "40000001", "exposure_us": 8000, "gain_db": 0},
+            "images": {"save": "all", "keep_days": 3},
+        }))
+        self.assertEqual(config.plc.pose1_side, "top")
+        self.assertEqual(config.camera.serial_number, "40000001")
+        self.assertEqual(config.camera.exposure_us, 8000)
+        self.assertIsNone(config.camera.user_set)
+        self.assertEqual((config.images.save, config.images.keep_days), ("all", 3))
+        defaults = load_config(self.write({}))
+        self.assertEqual(defaults.plc.pose1_side, "left")
+        self.assertEqual(defaults.images.save, "failed")
+
     def test_bom_is_accepted(self):
         path = self.write({"plc": {"position_unit_mm": 0.1}}, encoding="utf-8-sig")
         self.assertEqual(load_config(path).plc.position_unit_mm, 0.1)
@@ -44,6 +59,18 @@ class ConfigFileTests(unittest.TestCase):
             {"calibration": {"mm_per_pixel_x": 0.05}},
             {"calibration": {"mm_per_pixel_x": -0.05, "mm_per_pixel_y": 0.05}},
             {"calibration": []},
+            {"plc": {"pose1_side": "Left"}},
+            {"plc": {"pose1_side": "center"}},
+            {"camera": {"exposure_us": 0}},
+            {"camera": {"exposure_us": "8000"}},
+            {"camera": {"gain_db": -1}},
+            {"camera": {"serial_number": 40000001}},  # must be text
+            {"camera": {"serial_number": ""}},
+            {"camera": {"grab_timeout_ms": 50}},
+            {"camera": {"exposure": 8000}},
+            {"images": {"save": "ng"}},
+            {"images": {"keep_days": 0}},
+            {"images": {"directory": None}},
             [],
         ):
             with self.subTest(data=data), self.assertRaises(ValueError):

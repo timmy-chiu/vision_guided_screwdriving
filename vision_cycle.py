@@ -68,7 +68,7 @@ class PoseProvider(Protocol):
         """Take one picture; the result is passed to locate() unchanged."""
 
     def locate(self, frame: Any) -> Sequence[tuple[float, float]]:
-        """Return 1..2 hole positions (X, Y) in mm, left to right."""
+        """Return 1..2 hole positions (X, Y) in mm, in Pose[0], Pose[1] order."""
 
 
 @dataclass(frozen=True)

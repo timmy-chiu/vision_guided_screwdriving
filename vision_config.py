@@ -1,5 +1,6 @@
-"""Settings in configs/config.json: PLC position unit, pixel calibration and
-screw-hole detector parameters (meaning and tuning hints in README).
+"""Settings in configs/config.json: PLC position unit and pose order, pixel
+calibration, screw-hole detector parameters, camera and saved pictures
+(meaning and tuning hints in README).
 
 Missing keys take the defaults below. Unknown keys are rejected, so a typo
 cannot be silently ignored.
@@ -30,13 +31,76 @@ def _require(checks: list[tuple[bool, str]]) -> None:
         raise ValueError("; ".join(errors))
 
 
+def _is_optional_text(value: Any) -> bool:
+    return value is None or (isinstance(value, str) and value.strip() != "")
+
+
+# Which hole goes to Pose[0] (pose 1), by its position in the image.
+POSE1_SIDES = ("left", "right", "top", "bottom")
+IMAGE_SAVE_MODES = ("none", "failed", "all")
+
+
 @dataclass(frozen=True)
 class PlcConfig:
     # VisionResult.Pose X/Y are INT counts of this many mm: at 0.001, 0.002 mm is sent as 2.
     position_unit_mm: float = DEFAULT_POSITION_UNIT_MM
+    # Two holes: the one on this side of the image is Pose[0], the other Pose[1].
+    # One hole: always Pose[0].
+    pose1_side: str = "left"
 
     def __post_init__(self) -> None:
-        _require([(self.position_unit_mm > 0, "plc.position_unit_mm must be > 0")])
+        _require([
+            (_is_number(self.position_unit_mm) and self.position_unit_mm > 0,
+             "plc.position_unit_mm must be > 0"),
+            (self.pose1_side in POSE1_SIDES,
+             f"plc.pose1_side must be one of {list(POSE1_SIDES)}"),
+        ])
+
+
+@dataclass(frozen=True)
+class CameraConfig:
+    """Basler GigE camera (pypylon). null keeps the camera's own setting."""
+
+    # null: the only camera found (the first one, with a warning, if several).
+    serial_number: str | None = None
+    # Load this saved camera setting first (e.g. "UserSet1" from pylon Viewer).
+    user_set: str | None = None
+    pixel_format: str | None = None  # e.g. "BayerRG8"; converted to BGR anyway
+    exposure_us: float | None = None
+    gain_db: float | None = None
+    grab_timeout_ms: int = 3000
+
+    def __post_init__(self) -> None:
+        _require([
+            (_is_optional_text(self.serial_number), "camera.serial_number must be null or text"),
+            (_is_optional_text(self.user_set), "camera.user_set must be null or text"),
+            (_is_optional_text(self.pixel_format), "camera.pixel_format must be null or text"),
+            (self.exposure_us is None or (_is_number(self.exposure_us) and self.exposure_us > 0),
+             "camera.exposure_us must be null or > 0"),
+            (self.gain_db is None or (_is_number(self.gain_db) and self.gain_db >= 0),
+             "camera.gain_db must be null or >= 0"),
+            (_is_int(self.grab_timeout_ms) and self.grab_timeout_ms >= 100,
+             "camera.grab_timeout_ms must be an integer >= 100"),
+        ])
+
+
+@dataclass(frozen=True)
+class ImageLogConfig:
+    """Raw pictures kept by vision_runner.py, one folder per day."""
+
+    save: str = "failed"  # none | failed (no usable result) | all
+    directory: str = "captures"  # relative paths are under the project folder
+    keep_days: int = 14
+
+    def __post_init__(self) -> None:
+        _require([
+            (self.save in IMAGE_SAVE_MODES,
+             f"images.save must be one of {list(IMAGE_SAVE_MODES)}"),
+            (self.directory is not None and _is_optional_text(self.directory),
+             "images.directory must be text"),
+            (_is_int(self.keep_days) and self.keep_days >= 1,
+             "images.keep_days must be an integer >= 1"),
+        ])
 
 
 @dataclass(frozen=True)
@@ -136,9 +200,17 @@ class VisionConfig:
     plc: PlcConfig = field(default_factory=PlcConfig)
     calibration: Calibration = field(default_factory=Calibration)
     detector: DetectorConfig = field(default_factory=DetectorConfig)
+    camera: CameraConfig = field(default_factory=CameraConfig)
+    images: ImageLogConfig = field(default_factory=ImageLogConfig)
 
 
-_SECTIONS = {"plc": PlcConfig, "calibration": Calibration, "detector": DetectorConfig}
+_SECTIONS = {
+    "plc": PlcConfig,
+    "calibration": Calibration,
+    "detector": DetectorConfig,
+    "camera": CameraConfig,
+    "images": ImageLogConfig,
+}
 
 
 def load_config(path: str | Path = CONFIG_PATH) -> VisionConfig:

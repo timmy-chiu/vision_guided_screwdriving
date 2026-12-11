@@ -416,6 +416,26 @@ def detect_holes(image: np.ndarray, config: DetectorConfig | None = None) -> lis
     return sorted(ring_holes or plain_holes, key=lambda hole: hole.x)
 
 
+_POSE_ORDER = {
+    "left": lambda hole: hole.x,
+    "right": lambda hole: -hole.x,
+    "top": lambda hole: hole.y,
+    "bottom": lambda hole: -hole.y,
+}
+
+
+def order_holes(holes: list[Hole], pose1_side: str = "left") -> list[Hole]:
+    """Pose order: the hole nearest pose1_side of the image first (plc.pose1_side).
+
+    Image directions: left = smaller x, top = smaller y.
+    """
+    try:
+        key = _POSE_ORDER[pose1_side]
+    except KeyError:
+        raise ValueError(f"pose1_side must be one of {list(_POSE_ORDER)}") from None
+    return sorted(holes, key=key)
+
+
 def robot_values(hole: Hole, config: VisionConfig) -> dict[str, float | int]:
     """x_mm/y_mm and the INT values the PLC would receive; empty until calibrated."""
     if not config.calibration.calibrated:
@@ -519,7 +539,8 @@ def main() -> int:
         start = time.perf_counter()
         try:
             image = read_image(path)
-            holes = detect_holes(image, config.detector)
+            # Numbered 1, 2 in the order they go to Pose[0], Pose[1].
+            holes = order_holes(detect_holes(image, config.detector), config.plc.pose1_side)
             elapsed = (time.perf_counter() - start) * 1000
             # Raises ValueError when a value exceeds the PLC INT range.
             entries = [asdict(hole) | robot_values(hole, config) for hole in holes]

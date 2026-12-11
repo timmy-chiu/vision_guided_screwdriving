@@ -1,6 +1,7 @@
 {
   "plc": {
-    "position_unit_mm": 0.001
+    "position_unit_mm": 0.001,
+    "pose1_side": "left"
   },
   "calibration": {
     "mm_per_pixel_x": 0.0044,
@@ -25,5 +26,18 @@
     "ring_max_center_offset": 0.15,
     "min_coverage": 0.60,
     "max_residual_px": 5.0
+  },
+  "camera": {
+    "serial_number": null,
+    "user_set": null,
+    "pixel_format": null,
+    "exposure_us": null,
+    "gain_db": null,
+    "grab_timeout_ms": 3000
+  },
+  "images": {
+    "save": "failed",
+    "directory": "captures",
+    "keep_days": 14
   }
 }

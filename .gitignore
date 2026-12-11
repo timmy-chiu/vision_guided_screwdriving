@@ -9,6 +9,9 @@ artifacts/
 results/
 results_*/
 
+# vision_runner.py 存下的相機原圖
+captures/
+
 # Python
 __pycache__/
 *.py[cod]
