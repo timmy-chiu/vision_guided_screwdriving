@@ -8,6 +8,7 @@ PC -> PLC: CCD_Equipment_status, CCD_Heartbeat, VisionResult
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import logging
 import struct
@@ -166,6 +167,20 @@ def _load_subscription_config(
         if config.keepalive_count < 1:
             raise RuntimeError("keepalive_subscription.keepalive_count must be at least 1")
     return config
+
+
+def value_only_datavalue(variant: Any) -> Any:
+    """A DataValue carrying only the value: B&R servers reject writes that carry
+    a StatusCode or timestamps (BadWriteNotSupported).
+
+    asyncua 1.0-1.1 name the status field StatusCode_ (StatusCode is a read-only
+    property there); 2.x name it StatusCode.
+    """
+    from asyncua import ua
+
+    names = {f.name for f in dataclasses.fields(ua.DataValue)}
+    status_field = "StatusCode_" if "StatusCode_" in names else "StatusCode"
+    return ua.DataValue(variant, **{status_field: None})
 
 
 class _LatencyStats:
@@ -362,9 +377,7 @@ class OpcUaClient:
                         f"unsupported OPC UA data_type {node_config.data_type!r} for {key}"
                     ) from exc
                 variant = ua.Variant(value, variant_type)
-            # B&R servers reject writes carrying StatusCode/timestamps
-            # (BadWriteNotSupported), so send a value-only DataValue.
-            data_value = ua.DataValue(variant, StatusCode=None)
+            data_value = value_only_datavalue(variant)
             self._timed("write", key, lambda: self._node(key).write_value(data_value))
 
     def _timed(self, op: str, key: str, request: Any) -> Any:

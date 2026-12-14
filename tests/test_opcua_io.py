@@ -14,6 +14,7 @@ from opcua_io import (
     commit_result,
     load_opcua_config,
     to_plc_int,
+    value_only_datavalue,
 )
 
 
@@ -246,6 +247,19 @@ class CommitTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             commit_result(client, poses_mm=[(32.768, 0)], unit_mm=0.001)  # > 32.767 mm
         self.assertEqual(client.writes, [])
+
+
+class ValueOnlyDataValueTests(unittest.TestCase):
+    def test_write_carries_value_only(self):
+        # B&R answers BadWriteNotSupported to a write carrying a StatusCode or
+        # timestamps; the encoding mask must say "value only" (0x01) on every
+        # asyncua version (the status field is StatusCode_ in 1.x, StatusCode in 2.x).
+        from asyncua import ua
+        from asyncua.ua.ua_binary import struct_to_binary
+
+        data_value = value_only_datavalue(ua.Variant(2, ua.VariantType.Int16))
+        self.assertIsNone(data_value.StatusCode)
+        self.assertEqual(struct_to_binary(data_value)[0], 0x01)
 
 
 if __name__ == "__main__":
