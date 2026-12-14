@@ -135,6 +135,8 @@ Y_mm = (y_px - origin_y_px) × mm_per_pixel_y
 
 `connection.timeout_seconds` 是每次讀寫等待 PLC 回應的上限；`connection.watchdog_interval_seconds`（預設同 `timeout_seconds`）是 asyncua 每隔多久探測一次 PLC，探測回應也給同樣的時間。asyncua 預設只給 1 秒，PLC 偶爾回應稍慢就會被判定斷線，因此不要調回 1 秒。
 
+`keepalive_subscription` 讓程式每次連上 PLC 都建立一個訂閱（預設監看 `CCDTrigger`，取樣 50 ms、發布 100 ms，沒有變化時每 5 秒一次 keep-alive），收到的通知不使用，`CCDTrigger` 仍照常輪詢。`keepalive_count` 不要調低：asyncua 超過 1.5 個 keep-alive 週期沒收到 PLC 回應，就會刪掉訂閱重建，重建失敗還會整個斷線重連；PLC 偶爾會把回應卡住 2 秒以上，keep-alive 設 1 秒時，10 分鐘內就被重建了 3 次。PLC 的 OPC UA server 在沒有任何訂閱時，約一成的讀寫回應會被卡住 0.5～1 秒；有訂閱時，超過 500 ms 的讀寫少了約 85%（2026-12-11 實測：每分鐘約 40 筆降到約 6 筆）。建立失敗只記警告、不中斷連線，讀寫照常，只是回到較慢的狀態。不要關閉（`"enabled": false`），除非 PLC 端已修正這個問題。斷線時日誌可能出現 PublishRequest 收到 `BadNoSubscription` 或 `BadSessionClosed` 的警告，這是訂閱隨連線關閉的正常現象。
+
 日誌會記錄每次讀寫超過 500 ms 的點位與耗時、斷線原因、每段連線持續多久，並每 10 分鐘彙總一次讀寫延遲，用來判斷 PLC 是否變慢。
 
 ```powershell
