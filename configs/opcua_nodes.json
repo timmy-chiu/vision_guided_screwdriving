@@ -10,13 +10,6 @@
     "interval_ms": 50,
     "reconnect_interval_ms": 1000
   },
-  "keepalive_subscription": {
-    "enabled": true,
-    "node": "ccd_trigger",
-    "sampling_interval_ms": 50,
-    "publishing_interval_ms": 100,
-    "keepalive_count": 50
-  },
   "nodes": {
     "equipment_status": {"node_id": "ns=6;s=::AsGlobalPV:Equipment_status", "data_type": "Int16"},
     "ccd_trigger": {"node_id": "ns=6;s=::AsGlobalPV:CCDTrigger", "data_type": "Int16"},

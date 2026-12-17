@@ -1,15 +1,9 @@
-import json
-import tempfile
 import threading
 import unittest
-from dataclasses import replace
-from pathlib import Path
-from unittest import mock
 
 from opcua_io import (
     OPCUA_CONFIG_PATH,
     EquipmentStatus,
-    OpcUaClient,
     clear_result,
     commit_result,
     load_opcua_config,
@@ -49,138 +43,6 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(EquipmentStatus.RUNNING, 1)
         self.assertEqual(EquipmentStatus.HOMING, 2)
         self.assertEqual(EquipmentStatus.ERROR, 3)
-
-    def test_keepalive_subscription_config(self):
-        sub = load_opcua_config(OPCUA_CONFIG_PATH).keepalive_subscription
-        self.assertTrue(sub.enabled)
-        self.assertEqual(sub.node, "ccd_trigger")
-        self.assertEqual(sub.sampling_interval_ms, 50)
-        self.assertEqual(sub.publishing_interval_ms, 100)
-        self.assertEqual(sub.keepalive_count, 50)
-
-
-def _write_config(directory: str, **sections) -> Path:
-    data = json.loads(OPCUA_CONFIG_PATH.read_text(encoding="utf-8"))
-    data.pop("keepalive_subscription", None)
-    data.update(sections)
-    path = Path(directory) / "opcua_nodes.json"
-    path.write_text(json.dumps(data), encoding="utf-8")
-    return path
-
-
-class SubscriptionConfigTests(unittest.TestCase):
-    def test_missing_section_defaults_to_enabled(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            sub = load_opcua_config(_write_config(tmp)).keepalive_subscription
-        self.assertTrue(sub.enabled)
-        self.assertEqual((sub.node, sub.sampling_interval_ms, sub.publishing_interval_ms,
-                          sub.keepalive_count), ("ccd_trigger", 50, 100, 50))
-
-    def test_rejects_bad_values(self):
-        bad = [
-            {"node": "no_such_node"},
-            {"sampling_interval_ms": 0},
-            {"publishing_interval_ms": -1},
-            {"keepalive_count": 0},
-        ]
-        for raw in bad:
-            with self.subTest(raw=raw), tempfile.TemporaryDirectory() as tmp:
-                with self.assertRaises(RuntimeError):
-                    load_opcua_config(_write_config(tmp, keepalive_subscription=raw))
-
-    def test_disabled_skips_validation(self):
-        raw = {"enabled": False, "node": "no_such_node"}
-        with tempfile.TemporaryDirectory() as tmp:
-            sub = load_opcua_config(_write_config(tmp, keepalive_subscription=raw)).keepalive_subscription
-        self.assertFalse(sub.enabled)
-
-
-class FakeSubscription:
-    def __init__(self, owner):
-        self.owner = owner
-
-    def subscribe_data_change(self, node, sampling_interval=0.0):
-        self.owner.monitored.append((node, sampling_interval))
-        return 1
-
-
-class FakeSyncClient:
-    """Stands in for asyncua.sync.Client during connect()."""
-
-    instances = []
-    fail_subscription = False
-
-    def __init__(self, url, timeout=4, watchdog_intervall=1.0):
-        self.aio_obj = mock.Mock(session_timeout=3_600_000, secure_channel_timeout=3_600_000)
-        self.subscriptions = []
-        self.monitored = []
-        FakeSyncClient.instances.append(self)
-
-    def set_user(self, username):
-        pass
-
-    def set_password(self, password):
-        pass
-
-    def connect(self):
-        pass
-
-    def disconnect(self):
-        pass
-
-    def get_node(self, node_id):
-        return node_id
-
-    def create_subscription(self, params, handler):
-        if FakeSyncClient.fail_subscription:
-            raise TimeoutError("no answer")
-        self.subscriptions.append((params, handler))
-        return FakeSubscription(self)
-
-
-class KeepaliveSubscriptionTests(unittest.TestCase):
-    def setUp(self):
-        FakeSyncClient.instances = []
-        FakeSyncClient.fail_subscription = False
-        patcher = mock.patch("asyncua.sync.Client", FakeSyncClient)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
-    def test_connect_opens_subscription_on_trigger(self):
-        client = OpcUaClient(load_opcua_config())
-        client.connect()
-        fake = FakeSyncClient.instances[-1]
-        self.assertEqual(len(fake.subscriptions), 1)
-        params, handler = fake.subscriptions[0]
-        self.assertEqual(params.RequestedPublishingInterval, 100)
-        self.assertEqual(params.RequestedMaxKeepAliveCount, 50)
-        self.assertGreaterEqual(params.RequestedLifetimeCount, 3 * params.RequestedMaxKeepAliveCount)
-        self.assertTrue(params.PublishingEnabled)
-        self.assertEqual(fake.monitored, [("ns=6;s=::AsGlobalPV:CCDTrigger", 50)])
-        handler.datachange_notification(None, 1, None)  # notifications are ignored
-
-    def test_each_reconnect_opens_a_new_subscription(self):
-        client = OpcUaClient(load_opcua_config())
-        client.connect()
-        client.disconnect()
-        client.connect()
-        self.assertEqual([len(f.subscriptions) for f in FakeSyncClient.instances], [1, 1])
-
-    def test_disabled_opens_none(self):
-        config = load_opcua_config()
-        config = replace(config, keepalive_subscription=replace(
-            config.keepalive_subscription, enabled=False))
-        client = OpcUaClient(config)
-        client.connect()
-        self.assertEqual(FakeSyncClient.instances[-1].subscriptions, [])
-
-    def test_failure_is_logged_and_connection_kept(self):
-        FakeSyncClient.fail_subscription = True
-        client = OpcUaClient(load_opcua_config())
-        with self.assertLogs("opcua_io", level="WARNING") as logs:
-            client.connect()
-        self.assertTrue(client.connected)
-        self.assertIn("keep-alive subscription on ccd_trigger failed", "\n".join(logs.output))
 
 
 class PlcUnitTests(unittest.TestCase):

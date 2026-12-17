@@ -14,7 +14,7 @@ import logging
 import struct
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 from enum import IntEnum
 from pathlib import Path
@@ -57,28 +57,6 @@ class OpcUaConnectionConfig:
 
 
 @dataclass(frozen=True)
-class OpcUaSubscriptionConfig:
-    """A subscription kept open only so the PLC answers Read/Write promptly.
-
-    With no subscription on it, the PLC's OPC UA server held back roughly one
-    Read/Write response in ten for up to about 1 s; with one subscription open
-    that dropped by about 85% (2026-12-11: about 40 per minute over 500 ms
-    without, about 6 with). CCDTrigger is still polled; notifications are ignored.
-    """
-
-    enabled: bool = True
-    node: str = "ccd_trigger"
-    sampling_interval_ms: float = 50.0
-    publishing_interval_ms: float = 100.0
-    # The server sends an empty publish response after this many publishing
-    # intervals without a change (50 x 100 ms: every 5 s). asyncua recreates a
-    # subscription that sends nothing for 1.5 keep-alive periods, and recreates
-    # it by reconnecting if that fails; the PLC holds responses for up to about
-    # 2.5 s, so a 1 s keep-alive (count 10) was recreated three times in 10 min.
-    keepalive_count: int = 50
-
-
-@dataclass(frozen=True)
 class OpcUaNodeConfig:
     node_id: str
     data_type: str
@@ -90,9 +68,6 @@ class OpcUaConfig:
     polling_interval_ms: int
     reconnect_interval_ms: int
     nodes: dict[str, OpcUaNodeConfig]
-    keepalive_subscription: OpcUaSubscriptionConfig = field(
-        default_factory=OpcUaSubscriptionConfig
-    )
 
     def node(self, key: str) -> OpcUaNodeConfig:
         try:
@@ -124,9 +99,6 @@ def load_opcua_config(path: str | Path = OPCUA_CONFIG_PATH) -> OpcUaConfig:
 
     polling = data.get("polling", {})
     timeout_seconds = float(connection.get("timeout_seconds", 4.0))
-    keepalive_subscription = _load_subscription_config(
-        data.get("keepalive_subscription", {}), nodes
-    )
     return OpcUaConfig(
         connection=OpcUaConnectionConfig(
             endpoint=endpoint,
@@ -140,33 +112,7 @@ def load_opcua_config(path: str | Path = OPCUA_CONFIG_PATH) -> OpcUaConfig:
         polling_interval_ms=int(polling.get("interval_ms", 50)),
         reconnect_interval_ms=int(polling.get("reconnect_interval_ms", 1000)),
         nodes=nodes,
-        keepalive_subscription=keepalive_subscription,
     )
-
-
-def _load_subscription_config(
-    raw: dict[str, Any], nodes: dict[str, OpcUaNodeConfig]
-) -> OpcUaSubscriptionConfig:
-    defaults = OpcUaSubscriptionConfig()
-    config = OpcUaSubscriptionConfig(
-        enabled=bool(raw.get("enabled", defaults.enabled)),
-        node=str(raw.get("node", defaults.node)).strip().lower(),
-        sampling_interval_ms=float(raw.get("sampling_interval_ms", defaults.sampling_interval_ms)),
-        publishing_interval_ms=float(
-            raw.get("publishing_interval_ms", defaults.publishing_interval_ms)
-        ),
-        keepalive_count=int(raw.get("keepalive_count", defaults.keepalive_count)),
-    )
-    if config.enabled:
-        if config.node not in nodes:
-            raise RuntimeError(
-                f"keepalive_subscription.node {config.node!r} is not one of the nodes"
-            )
-        if config.sampling_interval_ms <= 0 or config.publishing_interval_ms <= 0:
-            raise RuntimeError("keepalive_subscription intervals must be greater than zero")
-        if config.keepalive_count < 1:
-            raise RuntimeError("keepalive_subscription.keepalive_count must be at least 1")
-    return config
 
 
 def value_only_datavalue(variant: Any) -> Any:
@@ -210,20 +156,6 @@ class _LatencyStats:
             f"avg {avg:.1f} ms, max {self.max_ms:.0f} ms, "
             f"slow(>={SLOW_REQUEST_MS:.0f} ms) {self.slow}"
         )
-
-
-class _IgnoreNotifications:
-    """Handler for the keep-alive subscription, whose data is not used.
-
-    asyncua needs a handler: without one it queues every notification for an
-    iterator that nothing here would read.
-    """
-
-    def datachange_notification(self, node: Any, val: Any, data: Any) -> None:
-        pass
-
-    def status_change_notification(self, status: Any) -> None:
-        LOGGER.warning("keep-alive subscription status changed: %s", status)
 
 
 class OpcUaClient:
@@ -290,45 +222,6 @@ class OpcUaClient:
                 client.aio_obj.session_timeout / 1000,
                 client.aio_obj.secure_channel_timeout / 1000,
             )
-            self._start_keepalive_subscription(client)
-
-    def _start_keepalive_subscription(self, client: Any) -> None:
-        """Open the subscription that keeps the PLC answering promptly.
-
-        Polling works without it, only slower, so a failure is logged, not raised.
-        """
-        from asyncua import ua
-
-        sub = self.config.keepalive_subscription
-        if not sub.enabled:
-            return
-        params = ua.CreateSubscriptionParameters(
-            RequestedPublishingInterval=sub.publishing_interval_ms,
-            # The server deletes the subscription after this many publishing
-            # intervals with no publish request (at least 3 keep-alive periods),
-            # so one left by a lost connection is gone in 6 keep-alive periods.
-            RequestedLifetimeCount=sub.keepalive_count * 6,
-            RequestedMaxKeepAliveCount=sub.keepalive_count,
-            MaxNotificationsPerPublish=0,
-            PublishingEnabled=True,
-            Priority=0,
-        )
-        try:
-            subscription = client.create_subscription(params, _IgnoreNotifications())
-            subscription.subscribe_data_change(
-                client.get_node(self.config.node(sub.node).node_id),
-                sampling_interval=sub.sampling_interval_ms,
-            )
-        except Exception as exc:  # noqa: BLE001 - polling still works without it
-            LOGGER.warning(
-                "keep-alive subscription on %s failed, PLC responses may be slow: %s: %s",
-                sub.node, type(exc).__name__, exc,
-            )
-            return
-        LOGGER.info(
-            "keep-alive subscription on %s (sampling %.0f ms, publishing %.0f ms, keep-alive x%d)",
-            sub.node, sub.sampling_interval_ms, sub.publishing_interval_ms, sub.keepalive_count,
-        )
 
     async def _on_connection_lost(self, exc: Exception) -> None:
         """asyncua watchdog gave up on the connection (runs in its event-loop thread)."""
