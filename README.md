@@ -215,6 +215,7 @@ python flow_test_runner.py                    # Ctrl+C 結束，結束時寫 CCD
 - `scripts/uninstall_autostart.bat`：移除啟動捷徑。
 - 日誌寫在 `logs/vision.log`，每天午夜換檔，保留 30 天。
 - 要停止程式，直接關閉主控台視窗。
+- 部署到新電腦的完整步驟（網卡省電、睡眠、Windows 更新、網路、驗收）見 [DEPLOY.md](DEPLOY.md)，寫給新電腦上的 AI agent 照做。
 
 ## 演算法與適用範圍
 
