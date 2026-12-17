@@ -119,7 +119,7 @@ Y_mm = (y_px - origin_y_px) × mm_per_pixel_y
 
 ## PLC OPC UA 通訊
 
-連線資訊與點位表在 `configs/opcua_nodes.json`（`opc.tcp://192.168.10.1:4840`，匿名登入），對應 PLC 的 `Vision::VisionIO.var`／`VisionIO.typ`：
+連線資訊與點位表在 `configs/opcua_nodes.json`（`opc.tcp://172.16.12.1:4840`，以帳號密碼登入），對應 PLC 的 `Vision::VisionIO.var`／`VisionIO.typ`：
 
 | 方向 | 點位 | 型別 | 說明 |
 |---|---|---|---|
