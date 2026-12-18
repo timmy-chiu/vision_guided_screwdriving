@@ -68,7 +68,7 @@ Y_mm = (y_px - origin_y_px) × mm_per_pixel_y
 | `mm_per_pixel_x`／`mm_per_pixel_y` | `null` | 每像素對應幾 mm，兩個都要填。拍一把尺或已知尺寸的治具：實際長度 mm ÷ 影像中的像素長度。`null` 表示尚未標定，此時換算會報錯，不會把像素當 mm 送出。 |
 | `origin_x_px`／`origin_y_px` | `0` | 座標原點在影像中的像素位置，例如以影像中心為原點填 `1296`、`972`。 |
 
-座標軸方向沿用影像（x 向右、y 向下）。相機與手臂軸向不同（翻轉、旋轉）或有鏡頭畸變時，需要另做手眼標定，目前不處理。
+座標軸方向沿用影像（x 向右、y 向下）。相機與手臂軸向不同（翻轉、旋轉）或有鏡頭畸變時，需要另做手眼標定，目前不處理；軸向與比例可用 `calibration_capture.py` 量出（見[手眼校正](#手眼校正拍照同時讀手臂座標)）。
 
 ### `detector`：演算法參數
 
@@ -216,6 +216,69 @@ python flow_test_runner.py                    # Ctrl+C 結束，結束時寫 CCD
 - 日誌寫在 `logs/vision.log`，每天午夜換檔，保留 30 天。
 - 要停止程式，直接關閉主控台視窗。
 - 部署到新電腦的完整步驟（網卡省電、睡眠、Windows 更新、網路、驗收）見 [DEPLOY.md](DEPLOY.md)，寫給新電腦上的 AI agent 照做。
+
+## 手眼校正：拍照同時讀手臂座標
+
+相機裝在手臂上。校正時讓手臂帶著相機對同一個孔走幾個位置，每拍一張就記下手臂當下的座標和孔的像素位置，再擬合出「像素 → 手臂座標」的關係：每像素幾 µm、影像軸指向手臂哪個方向、有沒有鏡像、手臂重複精度。用的是真的產品孔（`--snap` 用的同一套演算法），不是印刷靶紙。
+
+### `robot`：ABB 手臂連線（Robot Web Services）
+
+| 鍵 | 預設 | 說明 |
+|---|---|---|
+| `rws_url` | `null` | 控制器網址。IRC5（RobotWare 6）用 `http://<IP>`，OmniCore（RobotWare 7）用 `https://<IP>`，程式依開頭自動選 RWS 1.0／2.0。`null` 不連手臂，座標改為手動輸入。 |
+| `username`／`password` | `"Default User"`／`"robotics"` | 控制器登入帳密（ABB 出廠預設）。 |
+| `mechunit` | `"ROB_1"` | 機械單元。 |
+| `tool`／`wobj`／`coordinate` | `"tool0"`／`"wobj0"`／`"Base"` | 讀哪個工具在哪個座標系的位置。**要和手臂程式套用視覺偏移時用的座標系相同**，量出來的軸向才是那個座標系的軸向。拍照姿態角度固定時，工具用 `tool0` 即可（法蘭和工具尖端的平移量相同）。`coordinate` 可為 `Base`、`World`、`Tool`、`Wobj`。 |
+| `verify_tls` | `false` | OmniCore 用自簽憑證，預設不驗證；已安裝信任憑證時可改 `true`。 |
+
+只用 Python 內建模組，不需另外安裝套件。先確認連得到：
+
+```powershell
+python robot_pose.py              # 印出 X Y Z (mm) 與 EZ EY EX (度)；教導器選相同工具、座標系時應一致
+```
+
+連不到時：確認電腦與控制器同網段；IRC5 接服務埠（192.168.125.1）可直接使用，接其他網路埠需要控制器有 PC Interface 選項；OmniCore 確認控制器防火牆允許 Robot Web Services。
+
+`rws_url` 有填時，`python vision_runner.py --snap` 也會在拍照後印出當下的手臂座標。
+
+### 擷取樣本
+
+```powershell
+python calibration_capture.py     # Enter 拍一筆，q 結束
+```
+
+每按一次 Enter：讀手臂座標 → 拍照 → 再讀一次手臂座標 → 找孔。前後兩次座標不同（相差超過 0.002 mm 或 0.002 度）表示拍照時手臂還在動，這筆不存，畫面會提示重拍。讀不到手臂時改為手動輸入 `X Y`（或 `X Y Z EZ EY EX`）。
+
+輸出在 `results_calibration/<日期_時間>/`：每筆的原圖 `001.png`…，以及 `samples.csv`（手臂 `X Y Z EZ EY EX`、找到幾個孔、`hole1`／`hole2` 的像素座標，孔的編號同 `pose1_side`）。
+
+拍法：
+
+- Z 和工具角度維持正式拍照時的值，只動 X、Y。
+- X、Y 都要動：3×3 網格，或沿 X 一條線加沿 Y 一條線，範圍讓孔跑過大半個畫面。
+- 同一個位置來回多拍幾次（例如中心點拍 3～5 次，每次先移開再回來），可看出重複精度。
+- 要一直追同一個孔。畫面有兩個孔時，其中一個跑出畫面，剩下的那個會變成 `hole1`；找到的孔數改變時程式會警告。
+
+### 擬合與判讀
+
+```powershell
+python calibration_capture.py --fit results_calibration\20261218_101500\samples.csv
+python calibration_capture.py --fit ...\samples.csv --hole 2    # 改用第 2 個孔
+```
+
+| 輸出 | 意思 |
+|---|---|
+| `X = a*u + b*v + c`／`Y = d*u + e*v + f` | 孔在像素 (u, v) 時，手臂要在哪裡才會看到它在那個位置（mm）。相機跟著手臂動，所以係數的正負號和孔在畫面裡移動的方向相反。 |
+| `image x (right): 4.4021 um/px, points to robot +X (… +0.38 deg off)` | 影像 x 方向每像素幾 µm，以及影像往右等於手臂哪個方向、偏了幾度。 |
+| `image y (down)` | 同上，影像往下的方向。 |
+| `one axis is mirrored` | 影像 x→y 的旋轉方向和手臂 X→Y 相反（一軸反向）。相機朝下拍、手臂 Z 朝上時通常如此，屬正常。 |
+| `angle between image x and y` | 應接近 90 度；差很多表示資料有問題。 |
+| `mm_per_pixel_x/y` | 可填回 `calibration` 的比例。 |
+| `robot reading - position from the picture` | 每筆手臂讀值與由影像推回的位置差多少 µm，包含手臂定位誤差、孔中心量測誤差。某一筆特別大時，看那張圖是否抓錯孔。 |
+| `same robot reading, taken again` | 手臂讀值相同（0.005 mm 內）的幾筆，實際落點彼此差多少 µm，即相機看到的重複精度（含停止後的殘振）。 |
+
+Z 或工具角度在樣本間有變化時會印 `WARNING`。
+
+目前回寫 PLC 的座標只套用比例（`calibration.mm_per_pixel_x/y`），沿用影像軸向，**不會依這裡量到的角度旋轉或鏡像**。角度要補償時，需在 PLC 端處理，或另外在程式加入旋轉。
 
 ## 演算法與適用範圍
 

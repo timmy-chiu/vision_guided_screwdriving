@@ -39,5 +39,15 @@
     "save": "failed",
     "directory": "captures",
     "keep_days": 14
+  },
+  "robot": {
+    "rws_url": null,
+    "username": "Default User",
+    "password": "robotics",
+    "mechunit": "ROB_1",
+    "tool": "tool0",
+    "wobj": "wobj0",
+    "coordinate": "Base",
+    "verify_tls": false
   }
 }

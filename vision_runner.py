@@ -6,6 +6,7 @@ Settings come from configs/config.json (read once at start; restart after editin
   detector         algorithm parameters
   camera           Basler camera selection, exposure, gain, grab timeout
   images           which raw pictures are kept (none | failed | all) and for how long
+  robot            ABB controller; --snap prints its position when rws_url is set
 
   python vision_runner.py                 run the PLC loop (Ctrl+C to stop)
   python vision_runner.py --list-cameras  show the cameras pylon can see
@@ -27,6 +28,7 @@ import numpy as np
 
 from basler_camera import BaslerCamera, CameraError, list_cameras
 from opcua_io import OPCUA_CONFIG_PATH, OpcUaClient, to_plc_int
+from robot_pose import AbbRwsReader, RobotPoseError
 from screw_hole_detector import (
     DetectionError,
     Hole,
@@ -243,6 +245,12 @@ def snap(args: argparse.Namespace) -> int:
     except CameraError as exc:
         LOGGER.error("camera: %s", exc)
         return 1
+    if config.robot.rws_url:
+        with AbbRwsReader(config.robot) as reader:
+            try:
+                print(f"robot {reader.read().as_text()}")
+            except RobotPoseError as exc:
+                print(f"robot position not read: {exc}")
     write_image(output / f"{stem}.png", image)
     print(f"picture {image.shape[1]} x {image.shape[0]} -> {output / f'{stem}.png'}")
     try:

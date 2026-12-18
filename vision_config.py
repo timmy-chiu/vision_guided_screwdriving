@@ -1,6 +1,6 @@
 """Settings in configs/config.json: PLC position unit and pose order, pixel
-calibration, screw-hole detector parameters, camera and saved pictures
-(meaning and tuning hints in README).
+calibration, screw-hole detector parameters, camera, saved pictures and the
+robot read during calibration (meaning and tuning hints in README).
 
 Missing keys take the defaults below. Unknown keys are rejected, so a typo
 cannot be silently ignored.
@@ -195,6 +195,47 @@ class DetectorConfig:
         ])
 
 
+RWS_COORDINATES = ("Base", "World", "Tool", "Wobj")
+
+
+@dataclass(frozen=True)
+class RobotConfig:
+    """ABB controller read over Robot Web Services when calibration pictures
+    are taken (robot_pose.py). Not used by the PLC loop."""
+
+    # null: no robot connection, positions are typed in.
+    # http://<ip> for IRC5 (RobotWare 6), https://<ip> for OmniCore (RobotWare 7).
+    rws_url: str | None = None
+    username: str = "Default User"
+    password: str = "robotics"
+    mechunit: str = "ROB_1"
+    tool: str = "tool0"
+    wobj: str = "wobj0"
+    coordinate: str = "Base"  # frame the position is given in
+    verify_tls: bool = False  # controllers ship a self-signed certificate
+
+    def __post_init__(self) -> None:
+        _require([
+            (self.rws_url is None
+             or (isinstance(self.rws_url, str)
+                 and self.rws_url.lower().startswith(("http://", "https://"))),
+             "robot.rws_url must be null or start with http:// or https://"),
+            *(
+                (isinstance(value, str) and value.strip() != "", f"robot.{name} must be text")
+                for name, value in (
+                    ("username", self.username),
+                    ("password", self.password),
+                    ("mechunit", self.mechunit),
+                    ("tool", self.tool),
+                    ("wobj", self.wobj),
+                )
+            ),
+            (self.coordinate in RWS_COORDINATES,
+             f"robot.coordinate must be one of {list(RWS_COORDINATES)}"),
+            (isinstance(self.verify_tls, bool), "robot.verify_tls must be true or false"),
+        ])
+
+
 @dataclass(frozen=True)
 class VisionConfig:
     plc: PlcConfig = field(default_factory=PlcConfig)
@@ -202,6 +243,7 @@ class VisionConfig:
     detector: DetectorConfig = field(default_factory=DetectorConfig)
     camera: CameraConfig = field(default_factory=CameraConfig)
     images: ImageLogConfig = field(default_factory=ImageLogConfig)
+    robot: RobotConfig = field(default_factory=RobotConfig)
 
 
 _SECTIONS = {
@@ -210,6 +252,7 @@ _SECTIONS = {
     "detector": DetectorConfig,
     "camera": CameraConfig,
     "images": ImageLogConfig,
+    "robot": RobotConfig,
 }
 
 

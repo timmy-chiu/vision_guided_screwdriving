@@ -40,6 +40,15 @@ class ConfigFileTests(unittest.TestCase):
         defaults = load_config(self.write({}))
         self.assertEqual(defaults.plc.pose1_side, "left")
         self.assertEqual(defaults.images.save, "failed")
+        self.assertIsNone(defaults.robot.rws_url)
+
+    def test_robot_section(self):
+        robot = load_config(self.write({
+            "robot": {"rws_url": "https://192.168.125.1", "tool": "tScrew", "coordinate": "Wobj"},
+        })).robot
+        self.assertEqual(robot.rws_url, "https://192.168.125.1")
+        self.assertEqual((robot.tool, robot.wobj, robot.coordinate), ("tScrew", "wobj0", "Wobj"))
+        self.assertFalse(robot.verify_tls)
 
     def test_bom_is_accepted(self):
         path = self.write({"plc": {"position_unit_mm": 0.1}}, encoding="utf-8-sig")
@@ -71,6 +80,11 @@ class ConfigFileTests(unittest.TestCase):
             {"images": {"save": "ng"}},
             {"images": {"keep_days": 0}},
             {"images": {"directory": None}},
+            {"robot": {"rws_url": "192.168.125.1"}},  # scheme missing
+            {"robot": {"coordinate": "base"}},
+            {"robot": {"tool": ""}},
+            {"robot": {"verify_tls": "false"}},
+            {"robot": {"ip": "192.168.125.1"}},
             [],
         ):
             with self.subTest(data=data), self.assertRaises(ValueError):
