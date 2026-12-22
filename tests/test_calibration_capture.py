@@ -22,6 +22,7 @@ from calibration_capture import (
 )
 from robot_pose import RobotPose
 from screw_hole_detector import Hole
+from target_detector import InkMark
 
 UM_PER_PX = 4.4
 CAMERA_TURN_DEG = 0.4
@@ -116,8 +117,9 @@ class CaptureHelperTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         path = Path(directory.name) / "samples.csv"
         holes = [Hole(100.25, 200.5, 1, 1, 0, 1, 0, 1, "m"), Hole(900, 210, 1, 1, 0, 1, 0, 1, "m")]
+        mark = InkMark(105.5, 196.25, 0.93, 900, (80, 170, 130, 220))
         rows = [
-            sample_row(1, "001.png", [1, 2, 3, 0, 0, 180], holes),
+            sample_row(1, "001.png", [1, 2, 3, 0, 0, 180], holes, mark),
             sample_row(2, "002.png", [1.5, 2, None, None, None, None], holes[1:]),
             sample_row(3, "003.png", [2, 2, 3, 0, 0, 180], []),
         ]
@@ -138,6 +140,12 @@ class CaptureHelperTests(unittest.TestCase):
 
         samples, _ = load_samples(path, hole=2)
         self.assertEqual([s.number for s in samples], ["1"])
+        with path.open(encoding="utf-8-sig") as file:
+            saved = list(csv.DictReader(file))
+        self.assertEqual(
+            [(r["mark_x_px"], r["mark_y_px"], r["turn_match"]) for r in saved],
+            [("105.500", "196.250", "0.930"), ("", "", ""), ("", "", "")],
+        )
 
     def test_fit_command(self):
         directory = tempfile.TemporaryDirectory()

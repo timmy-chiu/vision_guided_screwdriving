@@ -176,6 +176,7 @@ Basler 相機拍照 → `screw_hole_detector` 找孔 → 換算 mm → 回寫 PL
 ```powershell
 python vision_runner.py --list-cameras        # 列出相機型號、序號、IP
 python vision_runner.py --snap                # 拍一張並找孔，不連 PLC；原圖與標註圖存到 results_snap/
+python vision_runner.py --snap --target       # 改找印刷靶紙的圓心與藍色墨水印子（見「印刷靶紙與墨水打點」）
 python vision_runner.py                       # 正式執行，Ctrl+C 結束
 ```
 
@@ -219,7 +220,7 @@ python flow_test_runner.py                    # Ctrl+C 結束，結束時寫 CCD
 
 ## 手眼校正：拍照同時讀手臂座標
 
-相機裝在手臂上。校正時讓手臂帶著相機對同一個孔走幾個位置，每拍一張就記下手臂當下的座標和孔的像素位置，再擬合出「像素 → 手臂座標」的關係：每像素幾 µm、影像軸指向手臂哪個方向、有沒有鏡像、手臂重複精度。用的是真的產品孔（`--snap` 用的同一套演算法），不是印刷靶紙。
+相機裝在手臂上。校正時讓手臂帶著相機對同一個孔走幾個位置，每拍一張就記下手臂當下的座標和孔的像素位置，再擬合出「像素 → 手臂座標」的關係：每像素幾 µm、影像軸指向手臂哪個方向、有沒有鏡像、手臂重複精度。預設用真的產品孔（`--snap` 用的同一套演算法）；加 `--target` 改追印刷靶紙的圓心（見[印刷靶紙與墨水打點](#印刷靶紙與墨水打點--target)）。
 
 ### `robot`：ABB 手臂連線（Robot Web Services）
 
@@ -244,12 +245,13 @@ python robot_pose.py              # 印出 X Y Z (mm) 與 EZ EY EX (度)；教�
 ### 擷取樣本
 
 ```powershell
-python calibration_capture.py     # Enter 拍一筆，q 結束
+python calibration_capture.py             # Enter 拍一筆，q 結束
+python calibration_capture.py --target    # 同上，但追靶紙上的圓環／圓點中心
 ```
 
 每按一次 Enter：讀手臂座標 → 拍照 → 再讀一次手臂座標 → 找孔。前後兩次座標不同（相差超過 0.002 mm 或 0.002 度）表示拍照時手臂還在動，這筆不存，畫面會提示重拍。讀不到手臂時改為手動輸入 `X Y`（或 `X Y Z EZ EY EX`）。
 
-輸出在 `results_calibration/<日期_時間>/`：每筆的原圖 `001.png`…，以及 `samples.csv`（手臂 `X Y Z EZ EY EX`、找到幾個孔、`hole1`／`hole2` 的像素座標，孔的編號同 `pose1_side`）。
+輸出在 `results_calibration/<日期_時間>/`：每筆的原圖 `001.png`…，以及 `samples.csv`（手臂 `X Y Z EZ EY EX`、找到幾個孔、`hole1`／`hole2` 的像素座標，孔的編號同 `pose1_side`）。`--target` 時 `hole1` 是靶的圓心，另存標註圖 `001_target.png`；畫面裡有藍色墨水印子時，`mark_x_px`／`mark_y_px`／`turn_match` 記下印子的交叉點，畫面上也印出 B − A。
 
 拍法：
 
@@ -279,6 +281,47 @@ python calibration_capture.py --fit ...\samples.csv --hole 2    # 改用第 2 �
 Z 或工具角度在樣本間有變化時會印 `WARNING`。
 
 目前回寫 PLC 的座標只套用比例（`calibration.mm_per_pixel_x/y`），沿用影像軸向，**不會依這裡量到的角度旋轉或鏡像**。角度要補償時，需在 PLC 端處理，或另外在程式加入旋轉。
+
+### 印刷靶紙與墨水打點（`--target`）
+
+`target_detector.py` 在靶紙上找兩樣東西：
+
+- **A：黑色圓環（或實心圓點）的中心。** 取外框完整在畫面內、最靠近畫面中心的圓，用外緣擬合橢圓。墨水壓到圓環不會把中心拉偏。
+- **B：藍色墨水印子的交叉點。** 起子頭（鑽頭狀尖端）沾藍色墨水，在靶中央的空白處壓一次，繞起子軸轉 90 度再壓一次。兩次的印子合起來，繞那根軸轉 90 度後會和自己重疊；程式找「轉 90 度後和自己最吻合」的點當 B。印子是閃電形、S 形都可以，不必是直線。
+
+```powershell
+python vision_runner.py --snap --target          # 拍一張：A、B、B − A，標註圖存到 results_snap/
+python target_detector.py <圖檔或資料夾>         # 分析存好的圖：標註圖與 target_results.csv 存到 results_target/
+python calibration_capture.py --target           # 校正樣本追靶的圓心；有墨水時也記 B
+python vision_runner.py --target                 # PLC 正式流程，但 Pose1 回傳靶的圓心（只用於校正驗證）
+```
+
+輸出（用靶紙 PDF 做的模擬圖，不是實拍）：
+
+```
+ring centre A px=(1249.99, 994.42)  outer 750.1 px, inner 470.3 px
+ink crossing B px=(1281.36, 971.44)  turn match 1.00
+B - A = (+31.36, -22.98) px = (+138.0, -101.1) um, 171.1 um  (image x right, y down)
+```
+
+- B − A 是起子實際落點和靶心差多少。µm 用 `calibration.mm_per_pixel_x/y` 換算，方向是**影像**的 x（右）、y（下）；對應到手臂哪個方向，看 `--fit` 印出的軸向。
+- A、B 在同一張紙上，壓完拍一張就量得到，和手臂回到拍照點準不準無關。
+- 標註圖左上角是 A（紅）、B（紫）附近的放大圖。
+- `turn match`（0～1）：印子轉 90 度後和自己吻合的程度。低於 `ink_min_turn_match` 會印 WARNING：可能只壓了一次，或兩次的中心不在同一點（尖端不在旋轉軸上，或紙在兩次之間動了）。
+- B 是**轉動軸**的位置：轉起子主軸，B 是主軸中心；用手臂第 6 軸繞 TCP 轉，B 是 TCP。尖端偏離轉動軸時兩次印子會錯開，`turn match` 下降。
+- 墨水壓在黑色上看不見。印子碰到圓環時會警告，B 可能偏；打點要落在中央空白處（A 區空白直徑 2 mm，B 區 1 mm）。
+- 要彩色相機，白平衡要調好；分辨墨水靠的是顏色。
+
+`configs/config.json` 的 `target`：
+
+| 鍵 | 預設 | 說明 |
+|---|---|---|
+| `min_diameter_fraction`／`max_diameter_fraction` | `0.03`／`0.9` | 圓環外徑的範圍，影像短邊的比例。 |
+| `ink_min_blue` | `12` | 墨水要比紙和黑色印刷藍多少（Lab b）。紙上的藍色纖維被當成墨水時調高，淡的印子找不到時調低。 |
+| `ink_min_area_px` | `50` | 比這小的藍點不算。 |
+| `ink_min_turn_match` | `0.6` | `turn match` 低於此值時警告。 |
+
+這些門檻目前只用合成影像和靶紙 PDF 的模擬圖驗證過（中心誤差 < 0.1 px）；第一次實拍後，依標註圖確認或調整。
 
 ## 演算法與適用範圍
 

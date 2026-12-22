@@ -1,6 +1,7 @@
 """Settings in configs/config.json: PLC position unit and pose order, pixel
-calibration, screw-hole detector parameters, camera, saved pictures and the
-robot read during calibration (meaning and tuning hints in README).
+calibration, screw-hole detector parameters, camera, saved pictures, the
+robot read during calibration and the printed calibration target (meaning
+and tuning hints in README).
 
 Missing keys take the defaults below. Unknown keys are rejected, so a typo
 cannot be silently ignored.
@@ -195,6 +196,35 @@ class DetectorConfig:
         ])
 
 
+@dataclass(frozen=True)
+class TargetConfig:
+    """Printed calibration target (target_detector.py): the black ring or dot,
+    and the blue ink mark the tool left inside the ring."""
+
+    # Outer diameter of the ring or dot, as a fraction of the image short side.
+    min_diameter_fraction: float = 0.03
+    max_diameter_fraction: float = 0.9
+    # Ink: Lab b at least this much below the paper's (bluer than the paper).
+    ink_min_blue: float = 12.0
+    ink_min_area_px: int = 50
+    # Share of the mark lying on itself when turned 90 deg about the found
+    # centre. Lower: pressed only once, or the two presses do not share a centre.
+    ink_min_turn_match: float = 0.6
+
+    def __post_init__(self) -> None:
+        _require([
+            (_is_number(self.min_diameter_fraction) and _is_number(self.max_diameter_fraction)
+             and 0 < self.min_diameter_fraction < self.max_diameter_fraction <= 1,
+             "need 0 < target.min_diameter_fraction < target.max_diameter_fraction <= 1"),
+            (_is_number(self.ink_min_blue) and self.ink_min_blue > 0,
+             "target.ink_min_blue must be > 0"),
+            (_is_int(self.ink_min_area_px) and self.ink_min_area_px >= 1,
+             "target.ink_min_area_px must be an integer >= 1"),
+            (_is_number(self.ink_min_turn_match) and 0 <= self.ink_min_turn_match <= 1,
+             "target.ink_min_turn_match must be in 0..1"),
+        ])
+
+
 RWS_COORDINATES = ("Base", "World", "Tool", "Wobj")
 
 
@@ -244,6 +274,7 @@ class VisionConfig:
     camera: CameraConfig = field(default_factory=CameraConfig)
     images: ImageLogConfig = field(default_factory=ImageLogConfig)
     robot: RobotConfig = field(default_factory=RobotConfig)
+    target: TargetConfig = field(default_factory=TargetConfig)
 
 
 _SECTIONS = {
@@ -253,6 +284,7 @@ _SECTIONS = {
     "camera": CameraConfig,
     "images": ImageLogConfig,
     "robot": RobotConfig,
+    "target": TargetConfig,
 }
 
 

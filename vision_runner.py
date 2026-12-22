@@ -7,10 +7,15 @@ Settings come from configs/config.json (read once at start; restart after editin
   camera           Basler camera selection, exposure, gain, grab timeout
   images           which raw pictures are kept (none | failed | all) and for how long
   robot            ABB controller; --snap prints its position when rws_url is set
+  target           printed calibration target and blue ink mark (--target)
 
   python vision_runner.py                 run the PLC loop (Ctrl+C to stop)
   python vision_runner.py --list-cameras  show the cameras pylon can see
   python vision_runner.py --snap          one picture + detection, no PLC
+  python vision_runner.py --snap --target printed ring/dot centre instead of the
+                                          holes, and the blue ink crossing
+  python vision_runner.py --target        PLC loop sending the ring/dot centre as
+                                          Pose1: calibration runs only
 """
 
 from __future__ import annotations
@@ -38,7 +43,15 @@ from screw_hole_detector import (
     robot_values,
     write_image,
 )
-from vision_config import CONFIG_PATH, DetectorConfig, ImageLogConfig, VisionConfig, load_config
+from target_detector import analyse_target, annotate_target, describe, detect_ring
+from vision_config import (
+    CONFIG_PATH,
+    DetectorConfig,
+    ImageLogConfig,
+    TargetConfig,
+    VisionConfig,
+    load_config,
+)
 from vision_cycle import (
     ErrorCode,
     HardwareFailure,
@@ -188,6 +201,11 @@ class CameraPoseProvider:
             self.saver.save(frame, ok)
 
 
+def target_detection(config: TargetConfig) -> Callable[[np.ndarray, DetectorConfig], list[Hole]]:
+    """Detection for --target: the printed ring/dot centre as the only hole."""
+    return lambda frame, _detector: [detect_ring(frame, config).as_hole()]
+
+
 # ---- command line ------------------------------------------------------------
 def _load(path: str) -> VisionConfig | None:
     try:
@@ -214,10 +232,14 @@ def run(args: argparse.Namespace) -> int:
         config.plc.pose1_side, config.camera.serial_number or "(first found)",
         config.images.save, saver.directory,
     )
+    detect = detect_holes
+    if args.target:
+        LOGGER.warning("TARGET MODE: Pose1 is the centre of the printed ring/dot, not a screw hole")
+        detect = target_detection(config.target)
     unit_mm = config.plc.position_unit_mm
     cycle = VisionCycle(
         OpcUaClient(args.opcua_config),
-        CameraPoseProvider(config, camera, saver),
+        CameraPoseProvider(config, camera, saver, detect=detect),
         unit_mm=unit_mm,
     )
     try:
@@ -253,6 +275,8 @@ def snap(args: argparse.Namespace) -> int:
                 print(f"robot position not read: {exc}")
     write_image(output / f"{stem}.png", image)
     print(f"picture {image.shape[1]} x {image.shape[0]} -> {output / f'{stem}.png'}")
+    if args.target:
+        return _snap_target(config, image, output / f"{stem}_target.png")
     try:
         holes = order_holes(detect_holes(image, config.detector), config.plc.pose1_side)
     except DetectionError as exc:
@@ -265,6 +289,21 @@ def snap(args: argparse.Namespace) -> int:
             f"Pose{i}: px=({hole.x:.2f}, {hole.y:.2f}) mm=({values['x_mm']}, {values['y_mm']})"
             f" plc=({values['x_plc']}, {values['y_plc']}) {hole.method}"
         )
+    return 0
+
+
+def _snap_target(config: VisionConfig, image: np.ndarray, annotated: Path) -> int:
+    try:
+        result = analyse_target(image, config.target)
+    except DetectionError as exc:
+        print(f"no target found: {exc}")
+        return 1
+    write_image(annotated, annotate_target(image, result, config.calibration))
+    for line in describe(result, config.calibration):
+        print(line)
+    values = robot_values(result.ring.as_hole(), config)
+    print(f"Pose1 (target centre A): mm=({values['x_mm']}, {values['y_mm']})"
+          f" plc=({values['x_plc']}, {values['y_plc']})")
     return 0
 
 
@@ -294,6 +333,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     mode.add_argument("--list-cameras", action="store_true", help="list cameras and exit")
     mode.add_argument("--snap", action="store_true", help="one picture + detection, no PLC")
     parser.add_argument("--output", default="results_snap", help="--snap output folder")
+    parser.add_argument("--target", action="store_true",
+                        help="printed calibration target instead of screw holes")
     args = parser.parse_args(argv)
     if args.list_cameras:
         return show_cameras()

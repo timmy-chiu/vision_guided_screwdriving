@@ -9,9 +9,10 @@ from basler_camera import CameraError
 from opcua_io import EquipmentStatus
 from screw_hole_detector import DetectionError, Hole, order_holes
 from tests.test_vision_cycle import FakePlc
-from vision_config import Calibration, ImageLogConfig, PlcConfig, VisionConfig
+from vision_config import Calibration, ImageLogConfig, PlcConfig, TargetConfig, VisionConfig
 from vision_cycle import ErrorCode, HardwareFailure, VisionCycle, VisionFailure
-from vision_runner import CameraPoseProvider, ImageSaver
+from vision_runner import CameraPoseProvider, ImageSaver, target_detection
+from tests.synthetic_target import target_picture
 
 
 def hole(x, y):
@@ -115,6 +116,17 @@ class CameraPoseProviderTests(unittest.TestCase):
         with self.assertRaises(VisionFailure) as caught:
             p.locate(None)
         self.assertEqual(caught.exception.error_code, ErrorCode.INTERNAL)
+
+    def test_target_mode_sends_the_ring_centre(self):
+        saver = RecordingSaver()
+        p = CameraPoseProvider(config(), FakeCamera(), saver, target_detection(TargetConfig()))
+        [(x_mm, y_mm)] = p.locate(target_picture(ring=(400.3, 300.6)))
+        self.assertAlmostEqual(x_mm, 4.003, delta=0.001)  # 0.01 mm/px
+        self.assertAlmostEqual(y_mm, 6.012, delta=0.002)  # 0.02 mm/px
+        with self.assertRaises(VisionFailure) as caught:
+            p.locate(np.full((600, 800, 3), 230, np.uint8))  # blank paper
+        self.assertEqual(caught.exception.error_code, ErrorCode.NOT_FOUND)
+        self.assertEqual(saver.saved, [True, False])
 
     def test_camera_fault_reopens_on_next_capture(self):
         p, _ = provider()

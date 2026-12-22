@@ -50,6 +50,11 @@ class ConfigFileTests(unittest.TestCase):
         self.assertEqual((robot.tool, robot.wobj, robot.coordinate), ("tScrew", "wobj0", "Wobj"))
         self.assertFalse(robot.verify_tls)
 
+    def test_target_section(self):
+        target = load_config(self.write({"target": {"ink_min_blue": 20, "ink_min_area_px": 200}})).target
+        self.assertEqual((target.ink_min_blue, target.ink_min_area_px), (20, 200))
+        self.assertEqual(target.ink_min_turn_match, 0.6)
+
     def test_bom_is_accepted(self):
         path = self.write({"plc": {"position_unit_mm": 0.1}}, encoding="utf-8-sig")
         self.assertEqual(load_config(path).plc.position_unit_mm, 0.1)
@@ -85,6 +90,12 @@ class ConfigFileTests(unittest.TestCase):
             {"robot": {"tool": ""}},
             {"robot": {"verify_tls": "false"}},
             {"robot": {"ip": "192.168.125.1"}},
+            {"target": {"min_diameter_fraction": 0.5, "max_diameter_fraction": 0.4}},
+            {"target": {"max_diameter_fraction": 1.5}},
+            {"target": {"ink_min_blue": 0}},
+            {"target": {"ink_min_area_px": 10.5}},
+            {"target": {"ink_min_turn_match": 1.2}},
+            {"target": {"pin_diameter": 0.3}},
             [],
         ):
             with self.subTest(data=data), self.assertRaises(ValueError):

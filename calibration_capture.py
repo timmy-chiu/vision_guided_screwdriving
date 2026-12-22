@@ -8,7 +8,11 @@ saved under results_calibration/<date_time>/. Without robot.rws_url in
 configs/config.json, or when the controller does not answer, the position is
 typed in instead.
 
+With --target the printed ring/dot centre is hole 1 instead, and a blue ink
+mark (tool pressed at 0 and 90 degrees) is saved as mark_x/y_px with B - A.
+
   python calibration_capture.py                      take samples (Enter = one, q = quit)
+  python calibration_capture.py --target             same, on the printed target sheet
   python calibration_capture.py --fit <samples.csv>  camera axes, um/px, residuals, repeats
   python robot_pose.py                               only print the robot position
 
@@ -32,6 +36,7 @@ import numpy as np
 from basler_camera import BaslerCamera, CameraError
 from robot_pose import AbbRwsReader, RobotPose, RobotPoseError
 from screw_hole_detector import DetectionError, Hole, detect_holes, order_holes, write_image
+from target_detector import InkMark, analyse_target, annotate_target, describe
 from vision_config import CONFIG_PATH, load_config
 from vision_cycle import setup_logging
 
@@ -39,6 +44,7 @@ CSV_FIELDS = (
     "sample", "time", "image",
     "robot_x", "robot_y", "robot_z", "robot_ez", "robot_ey", "robot_ex",
     "holes", "hole1_x_px", "hole1_y_px", "hole2_x_px", "hole2_y_px",
+    "mark_x_px", "mark_y_px", "turn_match",
 )
 # Readings before and after the picture further apart than this: the arm was moving.
 MOVING_MM = 0.002
@@ -98,7 +104,11 @@ def _read(reader: AbbRwsReader | None) -> RobotPose | None:
 
 
 def sample_row(
-    number: int, image_name: str, pose: Sequence[float | None], holes: Sequence[Hole]
+    number: int,
+    image_name: str,
+    pose: Sequence[float | None],
+    holes: Sequence[Hole],
+    mark: InkMark | None = None,
 ) -> dict[str, str]:
     def text(value: float | None, digits: int) -> str:
         return "" if value is None else f"{value:.{digits}f}"
@@ -115,6 +125,9 @@ def sample_row(
         hole = holes[i - 1] if len(holes) >= i else None
         row[f"hole{i}_x_px"] = text(None if hole is None else hole.x, 3)
         row[f"hole{i}_y_px"] = text(None if hole is None else hole.y, 3)
+    row["mark_x_px"] = text(None if mark is None else mark.x, 3)
+    row["mark_y_px"] = text(None if mark is None else mark.y, 3)
+    row["turn_match"] = text(None if mark is None else mark.turn_match, 3)
     return row
 
 
@@ -167,22 +180,35 @@ def capture(args: argparse.Namespace) -> int:
                     print("  sample dropped")
                     continue
                 pose = typed
-            try:
-                holes = order_holes(detect_holes(image, config.detector), config.plc.pose1_side)
-            except DetectionError as exc:
-                holes = []
-                print(f"  no hole found: {exc}")
             number += 1
             image_name = f"{number:03d}.png"
+            mark, report = None, []
+            try:
+                if args.target:
+                    result = analyse_target(image, config.target)
+                    holes, mark = [result.ring.as_hole()], result.mark
+                    report = describe(result, config.calibration)[1:]
+                    write_image(
+                        folder / f"{number:03d}_target.png",
+                        annotate_target(image, result, config.calibration),
+                    )
+                else:
+                    holes = order_holes(detect_holes(image, config.detector), config.plc.pose1_side)
+            except DetectionError as exc:
+                holes = []
+                print(f"  no {'target' if args.target else 'hole'} found: {exc}")
             write_image(folder / image_name, image)
             with csv_path.open("a", newline="", encoding="utf-8-sig") as file:
                 csv.DictWriter(file, fieldnames=CSV_FIELDS).writerow(
-                    sample_row(number, image_name, pose, holes)
+                    sample_row(number, image_name, pose, holes, mark)
                 )
             found = "  ".join(
-                f"hole{i} px=({hole.x:.2f}, {hole.y:.2f})" for i, hole in enumerate(holes, 1)
+                f"{'target' if args.target else f'hole{i}'} px=({hole.x:.2f}, {hole.y:.2f})"
+                for i, hole in enumerate(holes, 1)
             )
             print(f"  #{number} robot X={pose[0]:.3f} Y={pose[1]:.3f}  {found}")
+            for line in report:
+                print(f"  {line}")
             if holes and first_hole_count is None:
                 first_hole_count = len(holes)
             elif holes and len(holes) != first_hole_count:
@@ -410,6 +436,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--config", default=str(CONFIG_PATH), help="configs/config.json")
     parser.add_argument("--output", default="results_calibration", help="capture output folder")
+    parser.add_argument("--target", action="store_true",
+                        help="capture: printed ring/dot centre as hole 1, and the ink mark")
     parser.add_argument("--fit", metavar="SAMPLES_CSV", help="analyse a samples.csv")
     parser.add_argument("--hole", type=int, choices=(1, 2), default=1,
                         help="--fit: which hole column (hole1 = Pose1 side)")

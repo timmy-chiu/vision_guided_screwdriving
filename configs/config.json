@@ -49,5 +49,12 @@
     "wobj": "wobj0",
     "coordinate": "Base",
     "verify_tls": false
+  },
+  "target": {
+    "min_diameter_fraction": 0.03,
+    "max_diameter_fraction": 0.9,
+    "ink_min_blue": 12.0,
+    "ink_min_area_px": 50,
+    "ink_min_turn_match": 0.6
   }
 }
