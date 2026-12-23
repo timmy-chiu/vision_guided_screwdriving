@@ -23,6 +23,7 @@ LOGGER = logging.getLogger("basler_camera")
 # Feature names, ace 2 (SFNC) first, then ace classic GigE.
 EXPOSURE_FEATURES = ("ExposureTime", "ExposureTimeAbs")
 GAIN_FEATURES = ("Gain", "GainAbs")
+BALANCE_FEATURES = ("BalanceRatio", "BalanceRatioAbs")
 
 
 class CameraError(RuntimeError):
@@ -206,6 +207,11 @@ class BaslerCamera:
         if config.gain_db is not None:
             self._set("GainAuto", "Off", required=False)
             self._set_first(GAIN_FEATURES, float(config.gain_db), "gain_db")
+        if config.white_balance_rgb is not None:
+            self._set("BalanceWhiteAuto", "Off", required=False)
+            for color, ratio in zip(("Red", "Green", "Blue"), config.white_balance_rgb):
+                self._set("BalanceRatioSelector", color)
+                self._set_first(BALANCE_FEATURES, float(ratio), "white_balance_rgb")
         # One frame per software trigger: no stale free-running frames.
         self._set("AcquisitionMode", "Continuous", required=False)
         self._set("TriggerSelector", "FrameStart")
@@ -231,7 +237,7 @@ class BaslerCamera:
             read("gain", (*GAIN_FEATURES, "GainRaw"))
             for color in ("Red", "Green", "Blue"):
                 if self._set("BalanceRatioSelector", color, required=False):
-                    read(f"balance_{color.lower()}", ("BalanceRatio", "BalanceRatioAbs"))
+                    read(f"balance_{color.lower()}", BALANCE_FEATURES)
         except Exception as exc:  # noqa: BLE001 - for display only
             LOGGER.debug("camera settings not read: %s", exc)
         return found

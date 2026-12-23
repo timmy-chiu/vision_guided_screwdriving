@@ -272,6 +272,40 @@ class BaslerCameraTests(unittest.TestCase):
         self.assertTrue(fake.user_set_loaded)
         self.assertEqual(fake.nodes["UserSetSelector"].value, "UserSet1")
 
+    def test_white_balance(self):
+        for classic, name in ((False, "BalanceRatio"), (True, "BalanceRatioAbs")):
+            with self.subTest(name=name):
+                pylon = FakePylon(classic=classic)
+                make, written = pylon.InstantCamera, {}
+
+                def with_balance(device):
+                    fake = make(device)
+                    selector = fake.nodes["BalanceRatioSelector"] = FakeNode("Green")
+                    fake.nodes["BalanceWhiteAuto"] = FakeNode("Continuous")
+
+                    class Ratio(FakeNode):
+                        Value = property(
+                            lambda self: written[selector.value],
+                            lambda self, value: written.update({selector.value: value}),
+                        )
+
+                    fake.nodes[name] = Ratio()
+                    return fake
+
+                pylon.InstantCamera = with_balance
+                camera = BaslerCamera(CameraConfig(white_balance_rgb=[1.98, 1.5, 1.9]),
+                                      pylon=pylon, genicam=FakeGenicam())
+                camera.open()
+                self.addCleanup(camera.close)
+                self.assertEqual(written, {"Red": 1.98, "Green": 1.5, "Blue": 1.9})
+                self.assertEqual(pylon.cameras[0].nodes["BalanceWhiteAuto"].value, "Off")
+
+    def test_white_balance_on_a_mono_camera(self):
+        camera = BaslerCamera(CameraConfig(white_balance_rgb=[1, 1, 1]), pylon=FakePylon(),
+                              genicam=FakeGenicam())
+        with self.assertRaisesRegex(CameraError, "BalanceRatioSelector"):
+            camera.open()
+
     def test_select_by_serial(self):
         devices = [("acA2500-14gc", "111"), ("a2A3536-9gcPRO", "222")]
         camera, _ = self.open(CameraConfig(serial_number="222"), devices=devices)

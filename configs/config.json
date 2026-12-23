@@ -29,10 +29,11 @@
   },
   "camera": {
     "serial_number": null,
-    "user_set": "UserSet1",
+    "user_set": "Default",
     "pixel_format": null,
-    "exposure_us": null,
+    "exposure_us": 5000,
     "gain_db": null,
+    "white_balance_rgb": [1.984375, 1.5, 1.90625],
     "grab_timeout_ms": 3000
   },
   "images": {

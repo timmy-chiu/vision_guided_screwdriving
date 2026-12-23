@@ -64,11 +64,14 @@ class CameraConfig:
 
     # null: the only camera found (the first one, with a warning, if several).
     serial_number: str | None = None
-    # Load this saved camera setting first (e.g. "UserSet1" from pylon Viewer).
+    # Load this set stored in the camera first: "Default" is the factory set, the
+    # same start in every camera of a model; "UserSet1" one saved in pylon Viewer.
     user_set: str | None = None
     pixel_format: str | None = None  # e.g. "BayerRG8"; converted to BGR anyway
     exposure_us: float | None = None
     gain_db: float | None = None
+    # BalanceRatio of red, green, blue, as pylon Viewer shows them.
+    white_balance_rgb: list[float] | None = None
     grab_timeout_ms: int = 3000
 
     def __post_init__(self) -> None:
@@ -80,6 +83,11 @@ class CameraConfig:
              "camera.exposure_us must be null or > 0"),
             (self.gain_db is None or (_is_number(self.gain_db) and self.gain_db >= 0),
              "camera.gain_db must be null or >= 0"),
+            (self.white_balance_rgb is None
+             or (isinstance(self.white_balance_rgb, (list, tuple))
+                 and len(self.white_balance_rgb) == 3
+                 and all(_is_number(ratio) and ratio > 0 for ratio in self.white_balance_rgb)),
+             "camera.white_balance_rgb must be null or 3 numbers > 0 (red, green, blue)"),
             (_is_int(self.grab_timeout_ms) and self.grab_timeout_ms >= 100,
              "camera.grab_timeout_ms must be an integer >= 100"),
         ])

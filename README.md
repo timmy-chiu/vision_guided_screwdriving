@@ -99,20 +99,22 @@ Y_mm = (y_px - origin_y_px) × mm_per_pixel_y
 | 鍵 | 預設 | 說明 |
 |---|---|---|
 | `serial_number` | `null` | 指定相機序號（文字，例如 `"40123456"`，用 `--list-cameras` 查）。`null` 用找到的唯一一台；有多台時用第一台並在日誌警告。 |
-| `user_set` | `null` | 先載入相機內存的設定，例如 `"UserSet1"`。建議在 pylon Viewer 調好白平衡、Gamma、封包大小等，存進 UserSet1 再填這裡。 |
+| `user_set` | `null` | 先載入相機內存的設定。`"Default"` 是原廠設定，同型號的每台相機都一樣，之後再套用下面幾項；`"UserSet1"` 是自己在 pylon Viewer 存的那組。目前用 `"Default"`。 |
 | `pixel_format` | `null` | 例如 `"BayerRG8"`。不論格式，程式都轉成 BGR 給演算法。 |
 | `exposure_us` | `null` | 曝光時間（µs），設定時會關閉自動曝光。ace 2 用 `ExposureTime`、ace classic 用 `ExposureTimeAbs`，程式自動選。 |
 | `gain_db` | `null` | 增益（dB），設定時會關閉自動增益。**acA2500-14gc 只有 `GainRaw`（非 dB）時會報錯**，請維持 `null`，改在 pylon Viewer 調整後存到 user set。 |
+| `white_balance_rgb` | `null` | 白平衡 `[R, G, B]`，即 pylon Viewer 的 `BalanceRatio`（acA2500-14gc 是 `BalanceRatioAbs`），設定時會關閉自動白平衡。 |
 | `grab_timeout_ms` | `3000` | 觸發後等待影像的上限，須大於曝光時間加傳輸時間。 |
 
 相機以軟體觸發拍照（`TriggerMode=On`、`TriggerSource=Software`），每次觸發只拍一張，不會拿到觸發前的舊影像。關閉相機時會改回 `TriggerMode=Off`，pylon Viewer 才能直接串流；程式被強制關閉（例如直接關主控台視窗）時來不及改，Viewer 按串流沒有影像，就在 Viewer 把 `TriggerMode`（`TriggerSelector` 選 `FrameStart`）改成 `Off`，不必重開相機。
 
-**白平衡、曝光會自己跑掉時**：在 pylon Viewer 調的值只在相機的暫存裡，斷電後會回到開機預設（出廠是 `Default` 原廠設定）。要固定下來：
+**曝光、白平衡以 `config.json` 為準**：程式每次開相機都先載入原廠設定（`user_set` = `"Default"`），再套用 `exposure_us`、`white_balance_rgb`，所以換另一台同型號相機、相機斷電、或在 Viewer 動過參數，拍出來都用同一組。要改參數時：
 
-1. 在 pylon Viewer 調好曝光、增益、白平衡，並把 `ExposureAuto`、`GainAuto`、`BalanceWhiteAuto` 都設為 `Off`。
-2. User Set Control：`UserSetSelector` 選 `UserSet1`，執行 `UserSetSave`。
-3. 開機預設改成 `UserSet1`（acA2500-14gc 是 `UserSetDefaultSelector`，ace 2 是 `UserSetDefault`）。
-4. `configs/config.json` 的 `camera.user_set` 填 `"UserSet1"`，程式每次開相機都會重新載入。沒做第 2 步之前不要填，否則會載入舊的 UserSet1。
+1. 在 pylon Viewer 調好，把 `ExposureAuto`、`GainAuto`、`BalanceWhiteAuto` 設為 `Off`。
+2. 在 Viewer 抄下曝光，以及 `BalanceRatioSelector` 分別選 Red、Green、Blue 時的 `BalanceRatio`，填進 `config.json`。只在 Viewer 改、沒填進來的，程式開相機時會蓋掉。
+3. 還改了其他參數（Gamma、封包大小等）時，改用 `UserSetSave` 存進 `UserSet1`，並把 `user_set` 填 `"UserSet1"`；這樣每台相機都要各存一次。
+
+燈光或鏡頭不同時，曝光和白平衡要重調；`calibration` 的比例跟鏡頭和工作距離有關，換相機後也要重新確認。白平衡數值不能跨型號使用。
 
 ### `images`：存原圖（`vision_runner.py`）
 

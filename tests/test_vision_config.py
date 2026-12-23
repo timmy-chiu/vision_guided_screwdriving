@@ -78,6 +78,9 @@ class ConfigFileTests(unittest.TestCase):
             {"camera": {"exposure_us": 0}},
             {"camera": {"exposure_us": "8000"}},
             {"camera": {"gain_db": -1}},
+            {"camera": {"white_balance_rgb": [1.5, 1.0]}},
+            {"camera": {"white_balance_rgb": [1.5, 1.0, 0]}},
+            {"camera": {"white_balance_rgb": 1.5}},
             {"camera": {"serial_number": 40000001}},  # must be text
             {"camera": {"serial_number": ""}},
             {"camera": {"grab_timeout_ms": 50}},
