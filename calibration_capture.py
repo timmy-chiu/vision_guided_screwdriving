@@ -13,6 +13,7 @@ mark (tool pressed at 0 and 90 degrees) is saved as mark_x/y_px with B - A.
 
   python calibration_capture.py                      take samples (Enter = one, q = quit)
   python calibration_capture.py --target             same, on the printed target sheet
+  python calibration_gui.py                          same as --target, in a window with live view
   python calibration_capture.py --fit <samples.csv>  camera axes, um/px, residuals, repeats
   python robot_pose.py                               only print the robot position
 
@@ -29,7 +30,7 @@ import math
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Sequence
 
 import numpy as np
 
@@ -131,6 +132,60 @@ def sample_row(
     return row
 
 
+class RobotMoved(RuntimeError):
+    """The arm was still moving while the picture was taken."""
+
+
+def picture_with_pose(
+    camera: BaslerCamera, read: Callable[[], RobotPose | None]
+) -> tuple[np.ndarray, RobotPose | None]:
+    """One picture and the robot position at that moment (None when read gives
+    none). Raises CameraError, or RobotMoved when the arm did not stand still."""
+    before = read()
+    image = camera.grab()
+    after = read() if before is not None else None
+    if before is not None and after is not None and _moved(before, after):
+        raise RobotMoved("the robot moved during the picture")
+    return image, after if after is not None else before
+
+
+class SampleFolder:
+    """<root>/<date_time>/ with the pictures and samples.csv."""
+
+    def __init__(self, root: str | Path) -> None:
+        self.path = Path(root) / f"{datetime.now():%Y%m%d_%H%M%S}"
+        self.path.mkdir(parents=True, exist_ok=True)
+        self.csv_path = self.path / "samples.csv"
+        self.count = 0
+        with self.csv_path.open("w", newline="", encoding="utf-8-sig") as file:
+            csv.DictWriter(file, fieldnames=CSV_FIELDS).writeheader()
+
+    def add(
+        self,
+        image: np.ndarray,
+        pose: Sequence[float | None],
+        holes: Sequence[Hole],
+        mark: InkMark | None = None,
+        annotated: np.ndarray | None = None,
+    ) -> int:
+        """Saves the picture and its row; returns the sample number."""
+        number = self.count + 1
+        name = f"{number:03d}.png"
+        write_image(self.path / name, image)
+        if annotated is not None:
+            write_image(self.path / f"{number:03d}_target.png", annotated)
+        with self.csv_path.open("a", newline="", encoding="utf-8-sig") as file:
+            csv.DictWriter(file, fieldnames=CSV_FIELDS).writerow(
+                sample_row(number, name, pose, holes, mark)
+            )
+        self.count = number
+        return number
+
+
+def pose_values(pose: RobotPose) -> list[float | None]:
+    return [pose.x_mm, pose.y_mm, pose.z_mm, pose.ez_deg, pose.ey_deg, pose.ex_deg]
+
+
 def capture(args: argparse.Namespace) -> int:
     setup_logging()
     try:
@@ -138,70 +193,51 @@ def capture(args: argparse.Namespace) -> int:
     except (OSError, ValueError) as exc:
         print(f"invalid {args.config}: {exc}")
         return 2
-    folder = Path(args.output) / f"{datetime.now():%Y%m%d_%H%M%S}"
-    folder.mkdir(parents=True, exist_ok=True)
-    csv_path = folder / "samples.csv"
-    with csv_path.open("w", newline="", encoding="utf-8-sig") as file:
-        csv.DictWriter(file, fieldnames=CSV_FIELDS).writeheader()
-
+    folder = SampleFolder(args.output)
     reader = AbbRwsReader(config.robot) if config.robot.rws_url else None
-    print(f"samples -> {csv_path}")
+    print(f"samples -> {folder.csv_path}")
     print(f"robot position: {config.robot.rws_url or 'typed in (robot.rws_url is null)'}")
     camera = BaslerCamera(config.camera)
-    number, first_hole_count = 0, None
+    first_hole_count = None
     try:
         while True:
             try:
-                if input(f"[{number + 1}] Enter = take sample, q = quit: ").strip().lower() == "q":
+                if input(f"[{folder.count + 1}] Enter = take sample, q = quit: ").strip().lower() == "q":
                     break
             except EOFError:
                 break
             try:
                 if not camera.is_open:
                     camera.open()
-                before = _read(reader)
-                image = camera.grab()
+                image, read = picture_with_pose(camera, lambda: _read(reader))
             except CameraError as exc:
                 print(f"  camera: {exc}")
                 camera.close()
                 continue
-            after = _read(reader) if before is not None else None
-            if before is not None and after is not None and _moved(before, after):
-                print("  the robot moved during the picture: sample dropped, take it again")
+            except RobotMoved as exc:
+                print(f"  {exc}: sample dropped, take it again")
                 continue
-            read = after if after is not None else before
             if read is not None:
-                pose: list[float | None] = [
-                    read.x_mm, read.y_mm, read.z_mm, read.ez_deg, read.ey_deg, read.ex_deg
-                ]
+                pose = pose_values(read)
             else:
                 typed = _ask_pose()
                 if typed is None:
                     print("  sample dropped")
                     continue
                 pose = typed
-            number += 1
-            image_name = f"{number:03d}.png"
-            mark, report = None, []
+            mark, report, annotated = None, [], None
             try:
                 if args.target:
                     result = analyse_target(image, config.target)
                     holes, mark = [result.ring.as_hole()], result.mark
                     report = describe(result, config.calibration)[1:]
-                    write_image(
-                        folder / f"{number:03d}_target.png",
-                        annotate_target(image, result, config.calibration),
-                    )
+                    annotated = annotate_target(image, result, config.calibration)
                 else:
                     holes = order_holes(detect_holes(image, config.detector), config.plc.pose1_side)
             except DetectionError as exc:
                 holes = []
                 print(f"  no {'target' if args.target else 'hole'} found: {exc}")
-            write_image(folder / image_name, image)
-            with csv_path.open("a", newline="", encoding="utf-8-sig") as file:
-                csv.DictWriter(file, fieldnames=CSV_FIELDS).writerow(
-                    sample_row(number, image_name, pose, holes, mark)
-                )
+            number = folder.add(image, pose, holes, mark, annotated)
             found = "  ".join(
                 f"{'target' if args.target else f'hole{i}'} px=({hole.x:.2f}, {hole.y:.2f})"
                 for i, hole in enumerate(holes, 1)
@@ -222,9 +258,9 @@ def capture(args: argparse.Namespace) -> int:
         camera.close()
         if reader is not None:
             reader.close()
-    print(f"{number} sample(s) in {csv_path}")
-    if number:
-        print(f"next: python calibration_capture.py --fit {csv_path}")
+    print(f"{folder.count} sample(s) in {folder.csv_path}")
+    if folder.count:
+        print(f"next: python calibration_capture.py --fit {folder.csv_path}")
     return 0
 
 

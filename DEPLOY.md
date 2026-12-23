@@ -156,7 +156,7 @@ python -m pip install asyncua==2.2.0 numpy==2.5.5 opencv-python-headless==5.1.0.
 python -m unittest discover -s tests -t .
 ```
 
-版本號與原機相同；`requirements.txt` 只限範圍，會裝到較新的版本。單元測試要全部 OK（2026-12-21 是 107 個）；範例影像 image/*.bmp 沒放在 GitHub，所以會有 1 個 skipped，屬正常。GitHub 專案是公開的，clone 不需要登入。套件裝在系統 Python 即可；要用虛擬環境的話，一定要建在專案裡、名稱 `.venv`，`start_vision.bat` 會自動用它。`pypylon` 已內含 pylon 執行檔，不必另裝 pylon。
+版本號與原機相同；`requirements.txt` 只限範圍，會裝到較新的版本。單元測試要全部 OK（2026-12-23 是 126 個）；範例影像 image/*.bmp 沒放在 GitHub，所以會有 1 個 skipped，屬正常。GitHub 專案是公開的，clone 不需要登入。套件裝在系統 Python 即可；要用虛擬環境的話，一定要建在專案裡、名稱 `.venv`，`start_vision.bat` 會自動用它。`pypylon` 已內含 pylon 執行檔，不必另裝 pylon。
 
 ### 6. PLC 設定與連線
 
@@ -175,7 +175,7 @@ python vision_runner.py --list-cameras
 python vision_runner.py --snap
 ```
 
-第一行要列出相機的型號、序號、IP；第二行拍一張並找孔，原圖和標註圖存在 `results_snap/`，請使用者看標註圖確認孔位正確。相機型號、鏡頭、工作距離與原機不同時，要請使用者重新標定 `configs/config.json` 的 `calibration`，並確認 `detector.min_radius_fraction`／`max_radius_fraction` 仍涵蓋孔徑（細節見 README）。相機還沒接就跳過這步，在回報裡寫明。
+第一行要列出相機的型號、序號、IP；第二行拍一張並找孔，原圖和標註圖存在 `results_snap/`，請使用者看標註圖確認孔位正確。相機型號、鏡頭、工作距離與原機不同時，要請使用者重新標定 `configs/config.json` 的 `calibration`，並確認 `detector.min_radius_fraction`／`max_radius_fraction` 仍涵蓋孔徑（細節見 README）。`configs/config.json` 的 `camera.user_set` 是 `"UserSet1"`，程式每次開相機都會載入它：這台相機沒存過 UserSet1 時，要先請使用者在 pylon Viewer 調好並存進 UserSet1（步驟見 README 的 `camera`），否則拍照用的是原廠參數。相機還沒接就跳過這步，在回報裡寫明。
 
 ### 8. 驗收
 

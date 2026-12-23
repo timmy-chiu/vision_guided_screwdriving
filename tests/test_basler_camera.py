@@ -211,6 +211,19 @@ class BaslerCameraTests(unittest.TestCase):
         self.assertEqual(fake.nodes["ExposureAuto"].value, "Continuous")
         self.assertEqual(fake.nodes["PixelFormat"].history, [])
 
+    def test_close_leaves_the_trigger_off(self):
+        # Otherwise pylon Viewer streams nothing until the camera is restarted.
+        camera, fake = self.open()
+        camera.close()
+        self.assertEqual(fake.nodes["TriggerMode"].history, ["On", "Off"])
+        self.assertFalse(fake.opened or fake.grabbing or camera.is_open)
+
+    def test_close_when_unplugged(self):
+        camera, fake = self.open()
+        fake.nodes["TriggerMode"].writable = ("gone", "gone")  # setting it raises
+        camera.close()
+        self.assertFalse(fake.opened or camera.is_open)
+
     def test_ace2_exposure_and_gain(self):
         _, fake = self.open(CameraConfig(exposure_us=8000, gain_db=3.5, pixel_format="BayerRG8"))
         self.assertEqual(fake.nodes["ExposureAuto"].value, "Off")
@@ -230,6 +243,23 @@ class BaslerCameraTests(unittest.TestCase):
             camera.open()
         self.assertFalse(camera.is_open)
         self.assertFalse(pylon.cameras[0].opened)
+
+    def test_settings_readout(self):
+        camera, fake = self.open(classic=True)
+        self.assertEqual(camera.settings(), {"exposure_us": 5000.0, "gain": 0.0})
+        balance = {"Red": 1.516, "Green": 1.0, "Blue": 1.266}
+        selector = fake.nodes["BalanceRatioSelector"] = FakeNode("Green")
+
+        class Ratio(FakeNode):
+            Value = property(lambda self: balance[selector.value])
+
+        fake.nodes["BalanceRatioAbs"] = Ratio()
+        self.assertEqual(camera.settings(), {
+            "exposure_us": 5000.0, "gain": 0.0,
+            "balance_red": 1.516, "balance_green": 1.0, "balance_blue": 1.266,
+        })
+        camera.close()
+        self.assertEqual(camera.settings(), {})
 
     def test_rejected_value(self):
         pylon = FakePylon()

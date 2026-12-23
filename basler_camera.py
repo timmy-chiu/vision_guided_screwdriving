@@ -116,14 +116,22 @@ class BaslerCamera:
         )
 
     def close(self) -> None:
-        camera, self._camera = self._camera, None
+        camera = self._camera
         if camera is None:
             return
-        for step in ("StopGrabbing", "Close", "DestroyDevice"):
+
+        def trigger_off() -> None:
+            # The camera keeps its settings after we leave: with the trigger still
+            # on, pylon Viewer would stream nothing.
+            self._set("TriggerSelector", "FrameStart")
+            self._set("TriggerMode", "Off")
+
+        for step in (camera.StopGrabbing, trigger_off, camera.Close, camera.DestroyDevice):
             try:
-                getattr(camera, step)()
+                step()
             except Exception as exc:  # noqa: BLE001 - camera may already be gone
-                LOGGER.debug("camera %s ignored: %s", step, exc)
+                LOGGER.debug("camera %s ignored: %s", getattr(step, "__name__", step), exc)
+        self._camera = None
 
     def _find_device(self) -> Any:
         devices = list(self._pylon.TlFactory.GetInstance().EnumerateDevices())
@@ -203,6 +211,30 @@ class BaslerCamera:
         self._set("TriggerSelector", "FrameStart")
         self._set("TriggerMode", "On")
         self._set("TriggerSource", "Software")
+
+    def settings(self) -> dict[str, float]:
+        """Exposure (us), gain and white balance now in the camera, to see when
+        they changed; features this camera does not have are left out."""
+        if not self.is_open:
+            return {}
+        found: dict[str, float] = {}
+
+        def read(key: str, names: tuple[str, ...]) -> None:
+            for name in names:
+                node = self._node(name)
+                if node is not None:
+                    found[key] = float(node.Value)
+                    return
+
+        try:
+            read("exposure_us", EXPOSURE_FEATURES)
+            read("gain", (*GAIN_FEATURES, "GainRaw"))
+            for color in ("Red", "Green", "Blue"):
+                if self._set("BalanceRatioSelector", color, required=False):
+                    read(f"balance_{color.lower()}", ("BalanceRatio", "BalanceRatioAbs"))
+        except Exception as exc:  # noqa: BLE001 - for display only
+            LOGGER.debug("camera settings not read: %s", exc)
+        return found
 
     # ---- grab --------------------------------------------------------------
     def grab(self) -> np.ndarray:

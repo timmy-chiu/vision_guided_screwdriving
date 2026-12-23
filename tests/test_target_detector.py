@@ -19,7 +19,7 @@ from target_detector import (
     detect_ring,
     main,
 )
-from tests.synthetic_target import target_picture
+from tests.synthetic_target import spot_lit, target_picture, with_specks
 from vision_config import Calibration, TargetConfig
 
 
@@ -81,6 +81,48 @@ class TargetTests(unittest.TestCase):
         self.assertIn("reaches the black ring", " ".join(result.warnings))
         inside = analyse_target(target_picture(tool=(400.3 + 20, 300.6), half_length=40))
         self.assertEqual(inside.warnings, ())
+
+    def test_specks_and_uneven_light(self):
+        # As in the first real pictures: specks in the print, and light only in
+        # the middle, off centre, so the paper outside is as dark as the print.
+        picture = with_specks(spot_lit(target_picture(tool=None), (440, 320), 170, 0.55, 150), 12000)
+        true = (400.3, 300.6)
+
+        def error(ring):
+            return math.dist((ring.x, ring.y), true)
+
+        with self.assertRaises(DetectionError):
+            detect_ring(picture, TargetConfig(speckle_fraction=0, background_fraction=0))
+        specks_only = detect_ring(picture, TargetConfig(background_fraction=0))
+        ring = detect_ring(picture)
+        self.assertEqual(ring.kind, "ring")
+        self.assertLess(error(ring), 0.4)
+        self.assertLess(error(ring), 0.6 * error(specks_only))
+        self.assertLess(math.dist(ring.inner[0], ring.outer[0]), 0.5)
+
+    def test_solid_dot_larger_than_the_background_window(self):
+        ring = detect_ring(target_picture(inner=None, tool=None, outer=200))
+        self.assertEqual(ring.kind, "dot")
+        self.assertLess(math.dist((ring.x, ring.y), (400.3, 300.6)), 0.2)
+        self.assertAlmostEqual(ring.outer_diameter_px, 400, delta=4)
+
+    def test_pale_ink_is_found_by_darkness(self):
+        pale = (165, 160, 170)  # as grey as in the first real pictures
+        result = analyse_target(target_picture(ink=pale))
+        self.assertLess(math.dist((result.mark.x, result.mark.y), (406.7, 295.2)), 0.2)
+        self.assertGreater(result.mark.turn_match, 0.9)
+        self.assertEqual(result.warnings, ())
+
+    def test_small_dot_of_a_needle(self):
+        # 0.1 mm at 4.4 um/px is about 23 px.
+        result = analyse_target(target_picture(ink=(165, 160, 170), half_length=0.5, line=20))
+        self.assertLess(math.dist((result.mark.x, result.mark.y), (406.7, 295.2)), 0.2)
+        self.assertGreater(result.mark.turn_match, 0.9)
+
+    def test_empty_ring_has_no_mark(self):
+        for picture in (with_specks(target_picture(tool=None)),
+                        with_specks(spot_lit(target_picture(tool=None), (440, 320), 170, 0.55, 150), 12000)):
+            self.assertIsNone(analyse_target(picture).mark)
 
     def test_warm_paper_is_not_ink(self):
         # White balance off: paper much yellower than the black print.

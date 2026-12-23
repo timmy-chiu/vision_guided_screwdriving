@@ -105,7 +105,14 @@ Y_mm = (y_px - origin_y_px) × mm_per_pixel_y
 | `gain_db` | `null` | 增益（dB），設定時會關閉自動增益。**acA2500-14gc 只有 `GainRaw`（非 dB）時會報錯**，請維持 `null`，改在 pylon Viewer 調整後存到 user set。 |
 | `grab_timeout_ms` | `3000` | 觸發後等待影像的上限，須大於曝光時間加傳輸時間。 |
 
-相機以軟體觸發拍照（`TriggerMode=On`、`TriggerSource=Software`），每次觸發只拍一張，不會拿到觸發前的舊影像。
+相機以軟體觸發拍照（`TriggerMode=On`、`TriggerSource=Software`），每次觸發只拍一張，不會拿到觸發前的舊影像。關閉相機時會改回 `TriggerMode=Off`，pylon Viewer 才能直接串流；程式被強制關閉（例如直接關主控台視窗）時來不及改，Viewer 按串流沒有影像，就在 Viewer 把 `TriggerMode`（`TriggerSelector` 選 `FrameStart`）改成 `Off`，不必重開相機。
+
+**白平衡、曝光會自己跑掉時**：在 pylon Viewer 調的值只在相機的暫存裡，斷電後會回到開機預設（出廠是 `Default` 原廠設定）。要固定下來：
+
+1. 在 pylon Viewer 調好曝光、增益、白平衡，並把 `ExposureAuto`、`GainAuto`、`BalanceWhiteAuto` 都設為 `Off`。
+2. User Set Control：`UserSetSelector` 選 `UserSet1`，執行 `UserSetSave`。
+3. 開機預設改成 `UserSet1`（acA2500-14gc 是 `UserSetDefaultSelector`，ace 2 是 `UserSetDefault`）。
+4. `configs/config.json` 的 `camera.user_set` 填 `"UserSet1"`，程式每次開相機都會重新載入。沒做第 2 步之前不要填，否則會載入舊的 UserSet1。
 
 ### `images`：存原圖（`vision_runner.py`）
 
@@ -251,6 +258,14 @@ python calibration_capture.py --target    # 同上，但追靶紙上的圓環／
 
 每按一次 Enter：讀手臂座標 → 拍照 → 再讀一次手臂座標 → 找孔。前後兩次座標不同（相差超過 0.002 mm 或 0.002 度）表示拍照時手臂還在動，這筆不存，畫面會提示重拍。讀不到手臂時改為手動輸入 `X Y`（或 `X Y Z EZ EY EX`）。
 
+也可以用視窗操作（內容和 `--target` 相同，先關掉 pylon Viewer）：
+
+```powershell
+python calibration_gui.py
+```
+
+左邊是即時畫面（黃十字是畫面中心），按 Enter 或「拍照」後，右邊顯示標註圖、圓心座標、打點印子 B 和 B − A。`robot.rws_url` 有填時顯示手臂目前座標，並跟著每筆存檔；沒填時可以手動輸入。右上角是相機目前的曝光、增益、白平衡，數值變了就是相機設定跑掉了。找不到圓的照片不存。
+
 輸出在 `results_calibration/<日期_時間>/`：每筆的原圖 `001.png`…，以及 `samples.csv`（手臂 `X Y Z EZ EY EX`、找到幾個孔、`hole1`／`hole2` 的像素座標，孔的編號同 `pose1_side`）。`--target` 時 `hole1` 是靶的圓心，另存標註圖 `001_target.png`；畫面裡有藍色墨水印子時，`mark_x_px`／`mark_y_px`／`turn_match` 記下印子的交叉點，畫面上也印出 B − A。
 
 拍法：
@@ -286,7 +301,7 @@ Z 或工具角度在樣本間有變化時會印 `WARNING`。
 
 `target_detector.py` 在靶紙上找兩樣東西：
 
-- **A：黑色圓環（或實心圓點）的中心。** 取外框完整在畫面內、最靠近畫面中心的圓，用外緣擬合橢圓。墨水壓到圓環不會把中心拉偏。
+- **A：黑色圓環（或實心圓點）的中心。** 取外框完整在畫面內、最靠近畫面中心的圓，用外緣擬合橢圓。墨水壓到圓環不會把中心拉偏。擬合前先濾掉黑色裡的白點，並把打光不均拉平。
 - **B：藍色墨水印子的交叉點。** 起子頭（鑽頭狀尖端）沾藍色墨水，在靶中央的空白處壓一次，繞起子軸轉 90 度再壓一次。兩次的印子合起來，繞那根軸轉 90 度後會和自己重疊；程式找「轉 90 度後和自己最吻合」的點當 B。印子是閃電形、S 形都可以，不必是直線。
 
 ```powershell
@@ -310,18 +325,21 @@ B - A = (+31.36, -22.98) px = (+138.0, -101.1) um, 171.1 um  (image x right, y d
 - `turn match`（0～1）：印子轉 90 度後和自己吻合的程度。低於 `ink_min_turn_match` 會印 WARNING：可能只壓了一次，或兩次的中心不在同一點（尖端不在旋轉軸上，或紙在兩次之間動了）。
 - B 是**轉動軸**的位置：轉起子主軸，B 是主軸中心；用手臂第 6 軸繞 TCP 轉，B 是 TCP。尖端偏離轉動軸時兩次印子會錯開，`turn match` 下降。
 - 墨水壓在黑色上看不見。印子碰到圓環時會警告，B 可能偏；打點要落在中央空白處（A 區空白直徑 2 mm，B 區 1 mm）。
-- 要彩色相機，白平衡要調好；分辨墨水靠的是顏色。
+- 要彩色相機，白平衡要調好；分辨墨水靠的是顏色。找不到藍色時，改把圓環內比紙暗的部分當成印子（墨水很淡、白平衡跑掉時）。
 
 `configs/config.json` 的 `target`：
 
 | 鍵 | 預設 | 說明 |
 |---|---|---|
 | `min_diameter_fraction`／`max_diameter_fraction` | `0.03`／`0.9` | 圓環外徑的範圍，影像短邊的比例。 |
+| `speckle_fraction` | `0.011` | 濾掉黑色裡的白點（碳粉空隙、紙纖維），影像短邊的比例；`0` 不濾。 |
+| `background_fraction` | `0.4` | 用多大的範圍估計紙的亮度來拉平打光，影像短邊的比例，要比實心圓點大；`0` 不拉平。 |
 | `ink_min_blue` | `12` | 墨水要比紙和黑色印刷藍多少（Lab b）。紙上的藍色纖維被當成墨水時調高，淡的印子找不到時調低。 |
+| `ink_min_dark` | `15` | 找不到藍色時，圓環內比紙暗多少才算印子（紙 = 200）。 |
 | `ink_min_area_px` | `50` | 比這小的藍點不算。 |
 | `ink_min_turn_match` | `0.6` | `turn match` 低於此值時警告。 |
 
-這些門檻目前只用合成影像和靶紙 PDF 的模擬圖驗證過（中心誤差 < 0.1 px）；第一次實拍後，依標註圖確認或調整。
+合成影像和靶紙 PDF 的模擬圖中心誤差 < 0.1 px。2026-12-23 用 acA2500-14gc 實拍：圓環在打光不均、白平衡偏掉時都找得到，內外圈圓心差約 1～4 px；實際準度還沒用其他方法驗證。
 
 ## 演算法與適用範圍
 

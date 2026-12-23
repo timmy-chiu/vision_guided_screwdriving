@@ -3,9 +3,13 @@ mark the tool leaves when it is pressed twice, at 0 and at 90 degrees.
 
 Ring or dot: the round, colourless dark shape nearest the image centre whose
 outline lies fully inside the picture. Its centre comes from an ellipse fitted
-to the outer edge, so ink touching the ring does not move it.
+to the outer edge, so ink touching the ring does not move it. White specks in
+the print are filtered out and uneven light is levelled before the black is
+separated from the paper.
 
-Ink mark: pixels bluer than the paper and the black print (Lab b). The second
+Ink mark: pixels bluer than the paper and the black print (Lab b); when no
+blue is found (pale ink, white balance off), whatever is darker than the paper
+in the blank inside the ring. The second
 press is the first one turned 90 degrees about the tool axis, so the two
 together look the same after a quarter turn about that axis. The reported
 crossing is the point about which the ink best matches itself turned
@@ -40,6 +44,11 @@ MIN_INLIER_FRACTION = 0.7
 # makes the match peak smooth enough for a sub-pixel position.
 INK_SMOOTH_SIGMA_PX = 1.0
 INK_WINDOW_MARGIN_PX = 8
+# Lightness of paper after the light is levelled.
+PAPER_LEVEL = 200
+# The paper is taken to be at least this share of the brightest paper, so a dot
+# too large for the background window stays dark instead of counting as paper.
+MIN_BACKGROUND_SHARE = 0.5
 
 _GREEN, _RED, _BLUE, _WHITE = (0, 200, 0), (0, 0, 255), (255, 0, 160), (255, 255, 255)
 
@@ -102,15 +111,39 @@ class TargetResult:
 
 @dataclass(frozen=True)
 class _Planes:
+    light: np.ndarray  # uint8 lightness, specks filtered, paper levelled to PAPER_LEVEL
     dark: np.ndarray  # uint8 0/255: black print, ink left out
     blueness: np.ndarray  # float32: how much bluer than paper and print, Lab b units
+
+
+def _level_light(light: np.ndarray, window_fraction: float) -> np.ndarray:
+    """Lightness divided by the paper brightness around each pixel. The paper is
+    what is left when everything dark and smaller than the window is closed."""
+    height, width = light.shape
+    step = max(1, min(height, width) // 240)  # the light changes slowly: a small copy will do
+    small = cv2.resize(light, (max(1, width // step), max(1, height // step)),
+                       interpolation=cv2.INTER_AREA)
+    size = max(3, round(window_fraction * min(small.shape))) | 1
+    paper = cv2.morphologyEx(
+        small, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
+    )
+    paper = np.maximum(paper, MIN_BACKGROUND_SHARE * float(np.percentile(paper, 95)))
+    paper = cv2.GaussianBlur(paper.astype(np.float32), (0, 0), size / 6)
+    paper = cv2.resize(paper, (width, height), interpolation=cv2.INTER_LINEAR)
+    return np.clip(light * (PAPER_LEVEL / np.maximum(paper, 1)), 0, 255).astype(np.uint8)
 
 
 def _planes(image: np.ndarray, config: TargetConfig) -> _Planes:
     if image.ndim != 3 or image.shape[2] != 3:
         raise DetectionError("the target needs a colour (BGR) picture: blue ink is found by colour")
     lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
-    light = cv2.GaussianBlur(lab[:, :, 0], (5, 5), 0)
+    light = lab[:, :, 0]
+    speckle = round(config.speckle_fraction * min(light.shape)) | 1
+    if speckle >= 3:
+        light = cv2.medianBlur(light, speckle)
+    if config.background_fraction > 0:
+        light = _level_light(light, config.background_fraction)
+    light = cv2.GaussianBlur(light, (5, 5), 0)
     _, dark = cv2.threshold(light, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
     b = cv2.GaussianBlur(lab[:, :, 2], (3, 3), 0).astype(np.float32)
     printed = dark > 0
@@ -122,7 +155,7 @@ def _planes(image: np.ndarray, config: TargetConfig) -> _Planes:
     blueness = reference - b
     dark[blueness > config.ink_min_blue] = 0
     dark = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-    return _Planes(dark, blueness)
+    return _Planes(light, dark, blueness)
 
 
 # ---- ring or dot --------------------------------------------------------------
@@ -230,7 +263,7 @@ def _inner_edge(contours, links, parent: int, outer: tuple) -> tuple | None:
     return best
 
 
-# ---- blue ink mark ------------------------------------------------------------
+# ---- ink mark -----------------------------------------------------------------
 def _quarter_turn_centre(weight: np.ndarray) -> tuple[float, float, float]:
     """Point (x, y) in window pixels about which a square weight image best
     matches itself turned 90 degrees, and how well (0..1)."""
@@ -269,19 +302,48 @@ def detect_ink_mark(
     With centre (the ring's), reach_px tells how far the ink goes from it."""
     config = config or TargetConfig()
     planes = planes or _planes(image, config)
-    blueness = planes.blueness
+    try:
+        return _mark_centre(planes.blueness, config.ink_min_blue, config, centre)
+    except DetectionError as exc:
+        raise DetectionError(
+            f"no blue ink mark (Lab b at least {config.ink_min_blue:g} below the paper,"
+            f" {config.ink_min_area_px} px or more)"
+        ) from exc
+
+
+def detect_dark_mark(ring: Ring, planes: _Planes, config: TargetConfig) -> InkMark:
+    """The mark as whatever is darker than the paper in the blank inside the
+    ring: ink too pale to count as blue. Raises DetectionError without one."""
+    if ring.inner is None:
+        raise DetectionError("a solid dot has no blank inside to look for a mark")
+    (cx, cy), (w, h), angle = ring.inner
+    # Stay clear of the blurred edge of the print.
+    edge = max(6.0, 0.08 * min(w, h))
+    if min(w, h) <= 2 * edge:
+        raise DetectionError("the blank inside the ring is too small")
+    blank = np.zeros(planes.light.shape, np.uint8)
+    cv2.ellipse(blank, ((cx, cy), (w - edge, h - edge), angle), 1, -1)
+    inside = blank > 0
+    # The brighter half is paper even when the mark covers a good part.
+    values = planes.light[inside]
+    paper = float(np.median(values[values >= np.median(values)]))
+    darkness = np.where(inside, paper - planes.light.astype(np.float32), 0)
+    return _mark_centre(darkness, config.ink_min_dark, config, (ring.x, ring.y))
+
+
+def _mark_centre(
+    strength: np.ndarray, minimum: float, config: TargetConfig,
+    centre: tuple[float, float] | None,
+) -> InkMark:
+    """The mark in a picture of ink strength: ink is above minimum."""
     mask = cv2.morphologyEx(
-        (blueness > config.ink_min_blue).astype(np.uint8), cv2.MORPH_OPEN,
-        np.ones((3, 3), np.uint8),
+        (strength > minimum).astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)
     )
     count, labels, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
     big = [i for i in range(1, count) if stats[i, cv2.CC_STAT_AREA] >= config.ink_min_area_px]
     if not big:
-        raise DetectionError(
-            f"no blue ink mark (Lab b at least {config.ink_min_blue:g} below the paper,"
-            f" {config.ink_min_area_px} px or more)"
-        )
-    # The mark: the largest blue patch, and pieces near it (a broken line).
+        raise DetectionError("no ink mark")
+    # The mark: the largest patch of ink, and pieces near it (a broken line).
     main = max(big, key=lambda i: stats[i, cv2.CC_STAT_AREA])
     reach = 1.5 * max(stats[main, cv2.CC_STAT_WIDTH], stats[main, cv2.CC_STAT_HEIGHT])
     group = [i for i in big if math.dist(centroids[i], centroids[main]) <= reach]
@@ -290,16 +352,16 @@ def detect_ink_mark(
     x0, x1, y0, y1 = int(xs.min()), int(xs.max()) + 1, int(ys.min()), int(ys.max()) + 1
 
     # Soft weights: line edges count partly, which helps the sub-pixel match.
-    low = config.ink_min_blue / 2
-    strong = max(float(np.percentile(blueness[member], 90)), low + 1)
+    low = minimum / 2
+    strong = max(float(np.percentile(strength[member], 90)), low + 1)
     near = cv2.dilate(member.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
-    weight = np.clip((blueness - low) / (strong - low), 0, 1) * near
+    weight = np.clip((strength - low) / (strong - low), 0, 1) * near
 
     # Square window centred on the mark; outside the picture counts as no ink.
     half = math.ceil(max(x1 - x0, y1 - y0) / 2) + INK_WINDOW_MARGIN_PX
     left, top = (x0 + x1) // 2 - half, (y0 + y1) // 2 - half
     window = np.zeros((2 * half + 1, 2 * half + 1), np.float32)
-    height, width = blueness.shape
+    height, width = strength.shape
     sx0, sy0 = max(left, 0), max(top, 0)
     sx1, sy1 = min(left + window.shape[1], width), min(top + window.shape[0], height)
     window[sy0 - top:sy1 - top, sx0 - left:sx1 - left] = weight[sy0:sy1, sx0:sx1]
@@ -322,7 +384,10 @@ def analyse_target(image: np.ndarray, config: TargetConfig | None = None) -> Tar
     try:
         mark = detect_ink_mark(image, config, planes, centre=(ring.x, ring.y))
     except DetectionError:
-        return TargetResult(ring, None, ())
+        try:
+            mark = detect_dark_mark(ring, planes, config)
+        except DetectionError:
+            return TargetResult(ring, None, ())
     warnings = []
     if mark.turn_match < config.ink_min_turn_match:
         warnings.append(
@@ -335,9 +400,9 @@ def analyse_target(image: np.ndarray, config: TargetConfig | None = None) -> Tar
     if x0 <= 0 or y0 <= 0 or x1 >= width or y1 >= height:
         warnings.append("the ink mark touches the picture edge: part of it is missing")
     # Ink pixels next to the black: the part pressed on the print is hidden.
-    if ring.inner is not None and mark.reach_px >= ring.inner_diameter_px / 2 - 3:
+    if ring.inner is not None and mark.reach_px >= 0.9 * ring.inner_diameter_px / 2:
         warnings.append(
-            "the ink mark reaches the black ring, where blue does not show:"
+            "the ink mark reaches the black ring, where ink does not show:"
             " the crossing may be off"
         )
     return TargetResult(ring, mark, tuple(warnings))
@@ -359,7 +424,7 @@ def describe(result: TargetResult, calibration: Calibration | None = None) -> li
         size += f", inner {ring.inner_diameter_px:.1f} px"
     lines = [f"{ring.kind} centre A px=({ring.x:.2f}, {ring.y:.2f})  {size}"]
     if mark is None:
-        lines.append("no blue ink mark")
+        lines.append("no ink mark")
     else:
         lines.append(
             f"ink crossing B px=({mark.x:.2f}, {mark.y:.2f})  turn match {mark.turn_match:.2f}"

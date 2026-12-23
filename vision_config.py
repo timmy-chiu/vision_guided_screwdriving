@@ -204,8 +204,17 @@ class TargetConfig:
     # Outer diameter of the ring or dot, as a fraction of the image short side.
     min_diameter_fraction: float = 0.03
     max_diameter_fraction: float = 0.9
+    # White specks (gaps in the toner, paper fibres) up to about half this size
+    # are filtered out, as a fraction of the image short side; 0 = off.
+    speckle_fraction: float = 0.011
+    # Uneven light is levelled over a window this large (fraction of the image
+    # short side), which must be larger than a solid dot; 0 = off.
+    background_fraction: float = 0.4
     # Ink: Lab b at least this much below the paper's (bluer than the paper).
     ink_min_blue: float = 12.0
+    # No blue found: darker than the paper inside the ring by this much
+    # (lightness, paper = 200).
+    ink_min_dark: float = 15.0
     ink_min_area_px: int = 50
     # Share of the mark lying on itself when turned 90 deg about the found
     # centre. Lower: pressed only once, or the two presses do not share a centre.
@@ -218,6 +227,12 @@ class TargetConfig:
              "need 0 < target.min_diameter_fraction < target.max_diameter_fraction <= 1"),
             (_is_number(self.ink_min_blue) and self.ink_min_blue > 0,
              "target.ink_min_blue must be > 0"),
+            (_is_number(self.speckle_fraction) and 0 <= self.speckle_fraction <= 0.05,
+             "target.speckle_fraction must be in 0..0.05"),
+            (_is_number(self.background_fraction) and 0 <= self.background_fraction <= 1,
+             "target.background_fraction must be in 0..1"),
+            (_is_number(self.ink_min_dark) and self.ink_min_dark > 0,
+             "target.ink_min_dark must be > 0"),
             (_is_int(self.ink_min_area_px) and self.ink_min_area_px >= 1,
              "target.ink_min_area_px must be an integer >= 1"),
             (_is_number(self.ink_min_turn_match) and 0 <= self.ink_min_turn_match <= 1,
