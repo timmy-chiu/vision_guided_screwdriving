@@ -266,6 +266,8 @@ python calibration_capture.py --target    # 同上，但追靶紙上的圓環／
 python calibration_gui.py
 ```
 
+或直接點兩下 `start_calibration.bat`。結束時關校正視窗，不要關黑色的主控台視窗。
+
 左邊是即時畫面（黃十字是畫面中心），按 Enter 或「拍照」後，右邊顯示標註圖、圓心座標、打點印子 B 和 B − A。`robot.rws_url` 有填時顯示手臂目前座標，並跟著每筆存檔；沒填時可以手動輸入。右上角是相機目前的曝光、增益、白平衡，數值變了就是相機設定跑掉了。找不到圓的照片不存。
 
 輸出在 `results_calibration/<日期_時間>/`：每筆的原圖 `001.png`…，以及 `samples.csv`（手臂 `X Y Z EZ EY EX`、找到幾個孔、`hole1`／`hole2` 的像素座標，孔的編號同 `pose1_side`）。`--target` 時 `hole1` 是靶的圓心，另存標註圖 `001_target.png`；畫面裡有藍色墨水印子時，`mark_x_px`／`mark_y_px`／`turn_match` 記下印子的交叉點，畫面上也印出 B − A。
