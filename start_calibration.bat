@@ -1,5 +1,6 @@
 @echo off
-rem Opens the calibration window (live picture, circle centre, robot position).
+rem Opens the calibration window (live picture, screw holes, robot position;
+rem add --target for the printed target sheet).
 rem Close pylon Viewer first: only one program can use the camera.
 setlocal
 title Calibration - close the calibration window, not this one

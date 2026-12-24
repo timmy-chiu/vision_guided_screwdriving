@@ -31,7 +31,7 @@
     "serial_number": null,
     "user_set": "Default",
     "pixel_format": null,
-    "exposure_us": 5000,
+    "exposure_us": 800,
     "gain_db": null,
     "white_balance_rgb": [1.984375, 1.5, 1.90625],
     "grab_timeout_ms": 3000
@@ -42,14 +42,16 @@
     "keep_days": 14
   },
   "robot": {
-    "rws_url": null,
+    "rws_url": "https://172.16.12.110",
     "username": "Default User",
     "password": "robotics",
     "mechunit": "ROB_1",
     "tool": "tool0",
     "wobj": "wobj0",
     "coordinate": "Base",
-    "verify_tls": false
+    "verify_tls": false,
+    "image_x_axis": "-Y",
+    "image_y_axis": "-Z"
   },
   "target": {
     "min_diameter_fraction": 0.03,

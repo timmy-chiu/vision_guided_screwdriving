@@ -11,8 +11,10 @@ import numpy as np
 from calibration_capture import (
     CSV_FIELDS,
     Sample,
+    _angles,
     _axis_text,
     _moved,
+    turn_deg,
     analyse,
     fit_pixel_to_robot,
     load_samples,
@@ -111,6 +113,16 @@ class CaptureHelperTests(unittest.TestCase):
         self.assertFalse(_moved(still, RobotPose(10.001, 20, 30, 0, 0, -179.9995)))
         self.assertTrue(_moved(still, RobotPose(10.01, 20, 30, 0, 0, 179.9995)))
         self.assertTrue(_moved(still, RobotPose(10, 20, 30, 0.01, 0, 179.9995)))
+
+    def test_turn_near_ey_minus_90(self):
+        self.assertAlmostEqual(turn_deg((0, 0, 0), (10, 0, 0)), 10.0)
+        self.assertAlmostEqual(turn_deg((0, 0, 180), (0, 0, -179.9)), 0.1)
+        # Two readings of the standing arm (camera looking along robot X):
+        # EZ and EX change by 0.002 degree, the tool by far less.
+        before = RobotPose(290.3823, 143.3940, 785.9685, -95.0254, -85.9845, -83.6345)
+        after = RobotPose(290.3820, 143.3946, 785.9697, -95.0273, -85.9842, -83.6325)
+        self.assertLess(turn_deg(_angles(before), _angles(after)), 0.001)
+        self.assertFalse(_moved(before, after))
 
     def test_csv_round_trip(self):
         directory = tempfile.TemporaryDirectory()

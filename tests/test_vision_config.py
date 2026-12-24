@@ -49,6 +49,11 @@ class ConfigFileTests(unittest.TestCase):
         self.assertEqual(robot.rws_url, "https://192.168.125.1")
         self.assertEqual((robot.tool, robot.wobj, robot.coordinate), ("tScrew", "wobj0", "Wobj"))
         self.assertFalse(robot.verify_tls)
+        self.assertEqual(robot.image_axes, ((0, 1.0), (1, 1.0)))  # +X, +Y
+        turned = load_config(self.write({
+            "robot": {"image_x_axis": "-Y", "image_y_axis": "-Z"},
+        })).robot
+        self.assertEqual(turned.image_axes, ((1, -1.0), (2, -1.0)))
 
     def test_target_section(self):
         target = load_config(self.write({"target": {"ink_min_blue": 20, "ink_min_area_px": 200}})).target
@@ -93,6 +98,9 @@ class ConfigFileTests(unittest.TestCase):
             {"robot": {"tool": ""}},
             {"robot": {"verify_tls": "false"}},
             {"robot": {"ip": "192.168.125.1"}},
+            {"robot": {"image_x_axis": "Y"}},  # sign missing
+            {"robot": {"image_x_axis": "-y"}},
+            {"robot": {"image_x_axis": "-Y", "image_y_axis": "+Y"}},  # same axis
             {"target": {"min_diameter_fraction": 0.5, "max_diameter_fraction": 0.4}},
             {"target": {"max_diameter_fraction": 1.5}},
             {"target": {"ink_min_blue": 0}},

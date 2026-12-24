@@ -58,19 +58,39 @@ MAX_ANGLE_SPREAD_DEG = 0.05
 
 
 # ---- capture ------------------------------------------------------------------
+def _rotation(ez: float, ey: float, ex: float) -> np.ndarray:
+    """ABB Euler ZYX in degrees -> R = Rz(EZ) Ry(EY) Rx(EX)."""
+    z, y, x = np.radians([ez, ey, ex])
+    cz, sz, cy, sy, cx, sx = np.cos(z), np.sin(z), np.cos(y), np.sin(y), np.cos(x), np.sin(x)
+    return (
+        np.array([[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]])
+        @ np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]])
+        @ np.array([[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]])
+    )
+
+
+def turn_deg(before: Sequence[float], after: Sequence[float]) -> float:
+    """How far the tool turned between two orientations (EZ, EY, EX in degrees).
+
+    Not the Euler differences: near EY = +-90 degrees EZ and EX swing against
+    each other by many times the real turn (with EY = -86 a still arm reads
+    0.003 degree changes in EZ and EX, a real turn of 0.0005 degree)."""
+    relative = _rotation(*before).T @ _rotation(*after)
+    sine = np.linalg.norm([relative[2, 1] - relative[1, 2], relative[0, 2] - relative[2, 0],
+                           relative[1, 0] - relative[0, 1]]) / 2.0
+    cosine = (np.trace(relative) - 1.0) / 2.0
+    return math.degrees(math.atan2(sine, cosine))
+
+
+def _angles(pose: RobotPose) -> tuple[float, float, float]:
+    return pose.ez_deg, pose.ey_deg, pose.ex_deg
+
+
 def _moved(before: RobotPose, after: RobotPose) -> bool:
     return (
         math.dist((before.x_mm, before.y_mm, before.z_mm), (after.x_mm, after.y_mm, after.z_mm))
         > MOVING_MM
-        or max(
-            abs(_wrap_deg(a - b))
-            for a, b in (
-                (after.ez_deg, before.ez_deg),
-                (after.ey_deg, before.ey_deg),
-                (after.ex_deg, before.ex_deg),
-            )
-        )
-        > MOVING_DEG
+        or turn_deg(_angles(before), _angles(after)) > MOVING_DEG
     )
 
 
@@ -149,6 +169,23 @@ def picture_with_pose(
     return image, after if after is not None else before
 
 
+def still_pose(
+    read: Callable[[], RobotPose | None], pause: Callable[[], None]
+) -> RobotPose | None:
+    """The robot position read twice with a pause between (None when read gives
+    none). Raises RobotMoved when the two readings differ."""
+    before = read()
+    if before is None:
+        return None
+    pause()
+    after = read()
+    if after is None:
+        return None
+    if _moved(before, after):
+        raise RobotMoved("the robot is still moving")
+    return after
+
+
 class SampleFolder:
     """<root>/<date_time>/ with the pictures and samples.csv."""
 
@@ -167,13 +204,15 @@ class SampleFolder:
         holes: Sequence[Hole],
         mark: InkMark | None = None,
         annotated: np.ndarray | None = None,
+        annotated_suffix: str = "target",
     ) -> int:
-        """Saves the picture and its row; returns the sample number."""
+        """Saves the picture and its row; returns the sample number. The
+        annotated picture goes to <number>_<annotated_suffix>.png."""
         number = self.count + 1
         name = f"{number:03d}.png"
         write_image(self.path / name, image)
         if annotated is not None:
-            write_image(self.path / f"{number:03d}_target.png", annotated)
+            write_image(self.path / f"{number:03d}_{annotated_suffix}.png", annotated)
         with self.csv_path.open("a", newline="", encoding="utf-8-sig") as file:
             csv.DictWriter(file, fieldnames=CSV_FIELDS).writerow(
                 sample_row(number, name, pose, holes, mark)

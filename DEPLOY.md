@@ -156,7 +156,7 @@ python -m pip install asyncua==2.2.0 numpy==2.5.5 opencv-python-headless==5.1.0.
 python -m unittest discover -s tests -t .
 ```
 
-版本號與原機相同；`requirements.txt` 只限範圍，會裝到較新的版本。單元測試要全部 OK（2026-12-23 是 128 個）；範例影像 image/*.bmp 沒放在 GitHub，所以會有 1 個 skipped，屬正常。GitHub 專案是公開的，clone 不需要登入。套件裝在系統 Python 即可；要用虛擬環境的話，一定要建在專案裡、名稱 `.venv`，`start_vision.bat` 會自動用它。`pypylon` 已內含 pylon 執行檔，不必另裝 pylon。
+版本號與原機相同；`requirements.txt` 只限範圍，會裝到較新的版本。單元測試要全部 OK（2026-12-24 是 144 個）；範例影像 image/*.bmp 沒放在 GitHub，所以會有 1 個 skipped，屬正常。GitHub 專案是公開的，clone 不需要登入。套件裝在系統 Python 即可；要用虛擬環境的話，一定要建在專案裡、名稱 `.venv`，`start_vision.bat` 會自動用它。`pypylon` 已內含 pylon 執行檔，不必另裝 pylon。
 
 ### 6. PLC 設定與連線
 

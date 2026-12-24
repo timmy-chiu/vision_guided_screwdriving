@@ -1,29 +1,49 @@
-"""Calibration window: live picture, and after each shot the centre of the
-printed ring/dot, the ink mark and the robot position.
+"""Calibration window: live picture, the screw holes in each shot, and how far
+the arm then moved to reach a hole compared with where the camera put it.
 
 Left: live camera picture with a cross at the picture centre. Right: the last
-shot with the result drawn in. Enter or the button takes a shot. Every shot
-where the circle was found is saved exactly like calibration_capture.py --target
-does (picture, annotated picture, one row of samples.csv), so
+shot with the holes drawn in. Enter or the button takes a shot. Every shot
+where a hole was found is saved exactly like calibration_capture.py does
+(picture, annotated picture, one row of samples.csv), so
 calibration_capture.py --fit reads it.
+
+Then jog the arm until the screwdriver is on the hole and press Space or the
+record button. The arm position is read again (twice: it must stand still)
+and compared with the shot, along the robot axes of the picture
+(robot.image_x_axis / image_y_axis):
+
+  arm move    arm position now - arm position at the shot (mm)
+  camera      the hole in mm as the PLC gets it (calibration, image axes),
+              turned into a move along those robot axes
+  difference  arm move - camera
+
+When the axes and the scale are right, the difference is the same for every
+hole: the offset from the camera origin to the tool. Each record is one row
+of touch.csv next to samples.csv; touch.txt shows the same for Notepad.
+
+With --target the printed ring/dot centre is found instead of the screw holes,
+with the ink mark and B - A, as calibration_capture.py --target does.
 
 Robot position: read from the controller when robot.rws_url is set in
 configs/config.json; otherwise X Y [Z EZ EY EX] can be typed in.
 
 Close pylon Viewer first: only one program can use the camera.
 
-  python calibration_gui.py [--output results_calibration]
+  python calibration_gui.py [--target] [--output results_calibration]
+  python calibration_gui.py --report <folder>   touch.txt again from touch.csv
 """
 
 from __future__ import annotations
 
 import argparse
+import csv
 import logging
 import math
 import queue
 import threading
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -32,16 +52,19 @@ import numpy as np
 
 from basler_camera import BaslerCamera, CameraError
 from calibration_capture import (
+    MAX_ANGLE_SPREAD_DEG,
     RobotMoved,
     SampleFolder,
     parse_typed_pose,
     picture_with_pose,
     pose_values,
+    still_pose,
+    turn_deg,
 )
 from robot_pose import AbbRwsReader, RobotPose, RobotPoseError
-from screw_hole_detector import DetectionError
+from screw_hole_detector import DetectionError, Hole, annotate, detect_holes, order_holes
 from target_detector import TargetResult, analyse_target, annotate_target, offset_um
-from vision_config import CONFIG_PATH, VisionConfig, load_config
+from vision_config import CONFIG_PATH, Calibration, VisionConfig, load_config
 from vision_cycle import setup_logging
 
 LOGGER = logging.getLogger("calibration_gui")
@@ -49,18 +72,35 @@ CAMERA_RETRY_S = 2.0
 ROBOT_POLL_S = 0.5
 ROBOT_RETRY_S = 5.0  # after a failed read, which can take seconds to time out
 SETTINGS_POLL_S = 2.0
+TOUCH_PAUSE_S = 0.2  # between the two readings that show the arm stands still
 UI_POLL_MS = 40
 _CROSS = (0, 200, 255)
+
+TOUCH_CSV = "touch.csv"
+TOUCH_TXT = "touch.txt"  # the same records laid out for Notepad
+TOUCH_FIELDS = (
+    "sample", "time", "hole", "hole_x_px", "hole_y_px", "camera_x_mm", "camera_y_mm",
+    "image_x_axis", "image_y_axis",
+    "shot_x", "shot_y", "shot_z", "shot_ez", "shot_ey", "shot_ex",
+    "arm_x", "arm_y", "arm_z", "arm_ez", "arm_ey", "arm_ex",
+    "move_x", "move_y", "move_z", "expect_x", "expect_y", "expect_z",
+    "diff_x", "diff_y", "diff_z",
+)
+_POSE_KEYS = ("x", "y", "z", "ez", "ey", "ex")
+AXIS_NAMES = "XYZ"
+Axes = tuple[tuple[int, float], tuple[int, float]]  # RobotConfig.image_axes
 
 
 # ---- without a window (unit tested) ---------------------------------------------
 @dataclass(frozen=True)
 class Shot:
     image: np.ndarray  # what to show: annotated, or the plain picture when nothing was found
-    result: TargetResult | None
+    holes: list[Hole]  # in pose order (plc.pose1_side); on the target: the circle centre
     pose: list[float | None]
     number: int | None  # sample number; None when not saved
     error: str = ""
+    target: TargetResult | None = None  # the ring and ink mark, on the target only
+    on_target: bool = False
 
 
 def take_shot(
@@ -69,25 +109,79 @@ def take_shot(
     typed: Sequence[float | None] | None,
     folder: SampleFolder,
     config: VisionConfig,
+    target: bool = False,
 ) -> Shot:
-    """One picture with the robot position, analysed and saved. The typed
-    position is used when the robot gives none. Raises CameraError, RobotMoved."""
+    """One picture with the robot position, analysed and saved: the screw
+    holes, or with target the printed circle. The typed position is used when
+    the robot gives none. Raises CameraError, RobotMoved."""
     image, read = picture_with_pose(camera, read_pose)
     pose = pose_values(read) if read is not None else list(typed or [None] * 6)
     try:
-        result = analyse_target(image, config.target)
+        if target:
+            result = analyse_target(image, config.target)
+        else:
+            holes = order_holes(detect_holes(image, config.detector), config.plc.pose1_side)
     except (DetectionError, cv2.error) as exc:
-        return Shot(image, None, pose, None, str(exc))
-    annotated = annotate_target(image, result, config.calibration)
-    number = folder.add(image, pose, [result.ring.as_hole()], result.mark, annotated)
-    return Shot(annotated, result, pose, number)
+        return Shot(image, [], pose, None, str(exc), on_target=target)
+    if target:
+        holes = [result.ring.as_hole()]
+        annotated = annotate_target(image, result, config.calibration)
+        number = folder.add(image, pose, holes, result.mark, annotated)
+        return Shot(annotated, holes, pose, number, target=result, on_target=True)
+    annotated = annotate(image, holes)
+    number = folder.add(image, pose, holes, annotated=annotated, annotated_suffix="holes")
+    return Shot(annotated, holes, pose, number)
+
+
+def camera_mm(hole: Hole, calibration: Calibration) -> tuple[float, float] | None:
+    """The hole in mm as the PLC gets it; None before calibration."""
+    return calibration.pixel_to_mm(hole.x, hole.y) if calibration.calibrated else None
+
+
+def to_robot(camera: Sequence[float] | None, axes: Axes) -> tuple[float, float] | None:
+    """Camera mm (image x, y) -> the same move along the robot axes of image x
+    and image y: how far the arm moves to bring that point where the camera
+    origin was (the tool offset left out)."""
+    if camera is None:
+        return None
+    return (axes[0][1] * camera[0], axes[1][1] * camera[1])
+
+
+def axis_names(axes: Axes) -> tuple[str, str]:
+    return AXIS_NAMES[axes[0][0]], AXIS_NAMES[axes[1][0]]
+
+
+def xy_text(values: Sequence[float] | None, signed: bool = False) -> str:
+    if values is None:
+        return "—"
+    spec = "+.3f" if signed else ".3f"
+    return f"{values[0]:{spec}}, {values[1]:{spec}}"
 
 
 def shot_lines(shot: Shot, size: tuple[int, int], config: VisionConfig) -> list[str]:
     """The result in words; size = (width, height) of the picture."""
-    if shot.result is None:
-        return ["找不到圓，這張沒有存。", shot.error]
-    result, calibration = shot.result, config.calibration
+    if not shot.holes:
+        return [f"找不到{'圓' if shot.on_target else '孔'}，這張沒有存。", shot.error]
+    if shot.target is not None:
+        return _target_lines(shot.target, size, config.calibration)
+    calibration, axes = config.calibration, config.robot.image_axes
+    first, second = axis_names(axes)
+    lines = []
+    for number, hole in enumerate(shot.holes, 1):
+        lines.append(f"孔 {number}   x = {hole.x:.2f}   y = {hole.y:.2f} px   "
+                     f"直徑 {(hole.diameter_major + hole.diameter_minor) / 2:.0f} px")
+        mm = camera_mm(hole, calibration)
+        if mm is not None:
+            move = to_robot(mm, axes)
+            lines.append(f"        相機座標   x = {mm[0]:.3f}   y = {mm[1]:.3f} mm"
+                         f"   → 手臂 Δ{first} {move[0]:+.3f}   Δ{second} {move[1]:+.3f}")
+    if not calibration.calibrated:
+        lines.append("calibration 沒有設定 mm_per_pixel，算不出相機座標（mm）")
+    return lines
+
+
+def _target_lines(result: TargetResult, size: tuple[int, int],
+                  calibration: Calibration) -> list[str]:
     ring, mark = result.ring, result.mark
     lines = [f"圓心 A   x = {ring.x:.2f}   y = {ring.y:.2f} px"]
     dx, dy = ring.x - (size[0] - 1) / 2, ring.y - (size[1] - 1) / 2
@@ -115,6 +209,303 @@ def shot_lines(shot: Shot, size: tuple[int, int], config: VisionConfig) -> list[
         lines.append("⚠ B 不可靠：")
         lines.extend(result.warnings)
     return lines
+
+
+@dataclass(frozen=True)
+class Touch:
+    """The arm moved from where a shot was taken onto one of its holes."""
+
+    sample: int
+    hole_number: int  # 1 or 2, as in the shot
+    hole: Hole
+    camera_mm: tuple[float, float] | None  # image axes, as the PLC gets it
+    shot_pose: list[float | None]
+    arm_pose: list[float | None]
+    axes: Axes  # robot axis and sign of image x, image y
+
+    def robot_move(self, index: int) -> float | None:
+        """Arm position now - at the shot along robot X, Y or Z (0, 1, 2)."""
+        before, after = self.shot_pose[index], self.arm_pose[index]
+        return None if before is None or after is None else after - before
+
+    @property
+    def names(self) -> tuple[str, str]:
+        return axis_names(self.axes)
+
+    @property
+    def depth_axis(self) -> int:
+        """The robot axis along the viewing direction."""
+        return ({0, 1, 2} - {index for index, _ in self.axes}).pop()
+
+    @property
+    def move_mm(self) -> tuple[float, float]:
+        """Arm move along the robot axes of image x and image y."""
+        return (self.robot_move(self.axes[0][0]), self.robot_move(self.axes[1][0]))
+
+    @property
+    def expected_mm(self) -> tuple[float, float] | None:
+        """The camera position as a move along the same axes; None before calibration."""
+        return to_robot(self.camera_mm, self.axes)
+
+    @property
+    def difference_mm(self) -> tuple[float, float] | None:
+        """Arm move - camera; None before calibration."""
+        expected = self.expected_mm
+        if expected is None:
+            return None
+        move = self.move_mm
+        return (move[0] - expected[0], move[1] - expected[1])
+
+    @property
+    def angle_change_deg(self) -> float | None:
+        """How far the tool turned since the shot."""
+        before, after = self.shot_pose[3:6], self.arm_pose[3:6]
+        if None in before or None in after:
+            return None
+        return turn_deg(before, after)
+
+
+def make_touch(shot: Shot, hole_number: int, arm_pose: Sequence[float | None],
+               config: VisionConfig) -> Touch:
+    """Raises ValueError, with the reason in words, when it cannot be compared."""
+    if shot.number is None or not shot.holes:
+        raise ValueError("先拍一張找到孔的照片")
+    if not 1 <= hole_number <= len(shot.holes):
+        raise ValueError(f"這張只找到 {len(shot.holes)} 個孔，沒有孔 {hole_number}")
+    axes = config.robot.image_axes
+    needed = [index for index, _ in axes]
+    names = "、".join(axis_names(axes))
+    if any(shot.pose[index] is None for index in needed):
+        raise ValueError(f"拍照時沒有手臂 {names} 座標，無法比對")
+    if any(arm_pose[index] is None for index in needed):
+        raise ValueError(f"沒有手臂 {names} 座標")
+    hole = shot.holes[hole_number - 1]
+    return Touch(shot.number, hole_number, hole, camera_mm(hole, config.calibration),
+                 list(shot.pose), list(arm_pose), axes)
+
+
+def touch_row(touch: Touch) -> dict[str, str]:
+    def text(value: float | None, digits: int) -> str:
+        return "" if value is None else f"{value:.{digits}f}"
+
+    # mm to 6 places: touch.txt rounds them to 3 the same way the window does.
+    camera = touch.camera_mm or (None, None)
+    row = {
+        "sample": str(touch.sample),
+        "time": datetime.now().isoformat(timespec="milliseconds"),
+        "hole": str(touch.hole_number),
+        "hole_x_px": text(touch.hole.x, 3),
+        "hole_y_px": text(touch.hole.y, 3),
+        "camera_x_mm": text(camera[0], 6),
+        "camera_y_mm": text(camera[1], 6),
+        "image_x_axis": f"{'+' if touch.axes[0][1] > 0 else '-'}{touch.names[0]}",
+        "image_y_axis": f"{'+' if touch.axes[1][1] > 0 else '-'}{touch.names[1]}",
+    }
+    for prefix, pose in (("shot", touch.shot_pose), ("arm", touch.arm_pose)):
+        for index, (key, value) in enumerate(zip(_POSE_KEYS, pose)):
+            row[f"{prefix}_{key}"] = text(value, 6 if index < 3 else 4)
+    for index, key in enumerate(_POSE_KEYS[:3]):
+        row[f"move_{key}"] = text(touch.robot_move(index), 6)
+        row[f"expect_{key}"] = row[f"diff_{key}"] = ""
+    for (index, _), expected, difference in zip(
+        touch.axes, touch.expected_mm or (None, None), touch.difference_mm or (None, None)
+    ):
+        row[f"expect_{_POSE_KEYS[index]}"] = text(expected, 6)
+        row[f"diff_{_POSE_KEYS[index]}"] = text(difference, 6)
+    return row
+
+
+def append_touch(folder: str | Path, touch: Touch) -> Path:
+    """One row of <folder>/touch.csv, which gets its header when new."""
+    path = Path(folder) / TOUCH_CSV
+    new = not path.exists()
+    with path.open("a", newline="", encoding="utf-8-sig") as file:
+        writer = csv.DictWriter(file, fieldnames=TOUCH_FIELDS)
+        if new:
+            writer.writeheader()
+        writer.writerow(touch_row(touch))
+    return path
+
+
+# ---- touch.txt: touch.csv laid out for Notepad ----------------------------------
+_WIDE_SPACE = "\u3000"  # as wide as a Chinese character in any font
+_LABEL_CHARS = 5
+_COLUMN = 11
+
+
+def _label(text: str = "") -> str:
+    """Chinese label padded to the same width on every line: the numbers
+    after it line up even though Notepad's font is not monospaced for Chinese."""
+    return text + _WIDE_SPACE * (_LABEL_CHARS - len(text))
+
+
+def _number(row: dict[str, str], key: str) -> float | None:
+    text = (row.get(key) or "").strip()
+    return float(text) if text else None
+
+
+def _columns(values: Sequence[float | None], signed: bool = False) -> str:
+    spec = f">{'+' if signed else ''}{_COLUMN}.3f"
+    return "".join(" " * _COLUMN if value is None else f"{value:{spec}}"
+                   for value in values).rstrip()
+
+
+def touch_report(rows: Sequence[dict[str, str]], folder: str | Path) -> str:
+    """touch.csv rows as text: per record the arm at the shot and on the hole,
+    the move, the camera and the difference, then the mean difference."""
+    axes = rows[0].get("image_x_axis") or "+X", rows[0].get("image_y_axis") or "+Y"
+    depth = ({"X", "Y", "Z"} - {axes[0][-1], axes[1][-1]}).pop()
+    lines = [
+        "手眼校正：起子移到孔上的手臂座標，和相機看到的孔比對",
+        f"資料夾　{folder}",
+        f"軸向　　影像往右 = 手臂 {axes[0]}，影像往下 = 手臂 {axes[1]}，"
+        f"手臂 {depth} 是相機拍攝的方向（不比對）",
+        "單位　　mm，角度是度",
+        "手臂移動 = 移到孔上 − 拍照時；相機換算 = 相機座標換成手臂方向的移動量；",
+        "差值 = 手臂移動 − 相機換算（軸向和 mm_per_pixel 都對時，每一筆都一樣）",
+        f"這個檔由 {TOUCH_CSV} 產生，每記錄一筆就重寫一次。",
+    ]
+    header = _label() + "".join(f"{name:>{_COLUMN}}" for name in ("X", "Y", "Z", "EZ", "EY", "EX"))
+    differences = []
+    for number, row in enumerate(rows, 1):
+        sample = row.get("sample", "?")
+        image = f"{int(sample):03d}.png" if sample.isdigit() else "?"
+        time_text = (row.get("time") or "").replace("T", " ")[:19]
+        lines += [
+            "",
+            "=" * 60,
+            f"第 {number} 筆　{time_text}　照片 {image}　孔 {row.get('hole', '?')}",
+            "=" * 60,
+        ]
+        hole = [_number(row, key) for key in ("hole_x_px", "hole_y_px")]
+        camera = [_number(row, key) for key in ("camera_x_mm", "camera_y_mm")]
+        if None not in hole:
+            lines.append(f"{_label('孔在影像')}x = {hole[0]:.3f} px　y = {hole[1]:.3f} px")
+        if None not in camera:
+            lines.append(f"{_label('相機座標')}x = {camera[0]:.3f} mm　y = {camera[1]:.3f} mm"
+                         "（影像軸向，送 PLC 的值）")
+        lines += [
+            "",
+            header,
+            _label("拍照時手臂") + _columns([_number(row, f"shot_{key}") for key in _POSE_KEYS]),
+            _label("移到孔上") + _columns([_number(row, f"arm_{key}") for key in _POSE_KEYS]),
+            _label("手臂移動") + _columns([_number(row, f"move_{key}") for key in "xyz"], True),
+            _label("相機換算") + _columns([_number(row, f"expect_{key}") for key in "xyz"], True),
+            _label("差值") + _columns([_number(row, f"diff_{key}") for key in "xyz"], True),
+        ]
+        before = [_number(row, f"shot_{key}") for key in ("ez", "ey", "ex")]
+        after = [_number(row, f"arm_{key}") for key in ("ez", "ey", "ex")]
+        if None not in before and None not in after:
+            lines.append(f"{_label('工具轉動')}{turn_deg(before, after):.3f} 度")
+        difference = [_number(row, f"diff_{key}") for key in "xyz"]
+        if any(value is not None for value in difference):
+            differences.append(difference)
+    if differences:
+        present = [k for k in range(3) if all(d[k] is not None for d in differences)]
+        values = np.array([[d[k] for k in present] for d in differences])
+        mean, spread = [None] * 3, [None] * 3
+        for column, k in enumerate(present):
+            mean[k] = float(values[:, column].mean())
+            spread[k] = float(np.ptp(values[:, column]))
+        lines += [
+            "",
+            "=" * 60,
+            f"全部 {len(differences)} 筆",
+            "=" * 60,
+            _label() + "".join(f"{name:>{_COLUMN}}" for name in ("X", "Y", "Z")),
+            _label("差值平均") + _columns(mean, True),
+        ]
+        if len(differences) >= 2:
+            lines.append(_label("最大減最小") + _columns(spread))
+    return "\n".join(lines) + "\n"
+
+
+def write_touch_report(folder: str | Path) -> Path:
+    """<folder>/touch.txt from <folder>/touch.csv."""
+    folder = Path(folder)
+    with (folder / TOUCH_CSV).open(newline="", encoding="utf-8-sig") as file:
+        rows = list(csv.DictReader(file))
+    if not rows:
+        raise ValueError(f"{folder / TOUCH_CSV} has no records")
+    path = folder / TOUCH_TXT
+    # BOM and CRLF: every Notepad opens it as UTF-8 with line breaks.
+    with path.open("w", newline="\r\n", encoding="utf-8-sig") as file:
+        file.write(touch_report(rows, folder))
+    return path
+
+
+def touch_job(
+    read_pose: Callable[[], RobotPose | None],
+    shot: Shot,
+    hole_number: int,
+    typed: Sequence[float | None] | None,
+    folder: str | Path,
+    config: VisionConfig,
+    pause: Callable[[], None] = lambda: time.sleep(TOUCH_PAUSE_S),
+) -> tuple[str, Any]:
+    """Reads the arm, compares it with the shot and saves the row. Returns the
+    event for the window: ("touch", Touch) or ("message", text)."""
+    try:
+        read = still_pose(read_pose, pause)
+    except RobotMoved:
+        return ("message", "手臂還在動，這筆沒有記錄，停穩後再按一次。")
+    arm = pose_values(read) if read is not None else list(typed or [None] * 6)
+    try:
+        touch = make_touch(shot, hole_number, arm, config)
+    except ValueError as exc:
+        return ("message", f"沒有記錄：{exc}")
+    try:
+        append_touch(folder, touch)
+        write_touch_report(folder)
+    except OSError as exc:
+        return ("message", f"{TOUCH_CSV} 或 {TOUCH_TXT} 寫不進去（是不是用 Excel 開著？）：{exc}")
+    return ("touch", touch)
+
+
+def touch_lines(touch: Touch, on_target: bool = False) -> list[str]:
+    where = "圓心" if on_target else f"孔 {touch.hole_number}"
+    first, second = touch.names
+    text = "手臂移動   Δ{} = {:+.3f}   Δ{} = {:+.3f} mm".format(
+        first, touch.move_mm[0], second, touch.move_mm[1])
+    depth = touch.robot_move(touch.depth_axis)
+    if depth is not None:
+        text += f"   （Δ{AXIS_NAMES[touch.depth_axis]} = {depth:+.3f} mm）"
+    lines = [
+        f"手臂移到第 {touch.sample} 張的{where}",
+        "拍照時手臂   " + pose_lines(touch.shot_pose)[0],
+        "移到孔上       " + pose_lines(touch.arm_pose)[0],
+        text,
+    ]
+    if touch.camera_mm is None:
+        lines.append("相機座標   calibration 沒有設定 mm_per_pixel，無法比對")
+    else:
+        expected, difference = touch.expected_mm, touch.difference_mm
+        lines.append("相機座標   x = {:.3f}   y = {:.3f} mm（影像軸向，送 PLC 的值）".format(
+            *touch.camera_mm))
+        lines.append("換成手臂   Δ{} = {:+.3f}   Δ{} = {:+.3f} mm".format(
+            first, expected[0], second, expected[1]))
+        lines.append("差（手臂 − 相機）   Δ{} = {:+.3f}   Δ{} = {:+.3f} mm".format(
+            first, difference[0], second, difference[1]))
+    angle = touch.angle_change_deg
+    if angle is not None and angle > MAX_ANGLE_SPREAD_DEG:
+        lines.append(f"⚠ 工具角度和拍照時差了 {angle:.2f}°，差值包含轉動造成的位移")
+    return lines
+
+
+def summary_line(touches: Sequence[Touch]) -> str:
+    """Mean difference, and how far apart the records are (same offset or not)."""
+    differences = np.array([t.difference_mm for t in touches if t.difference_mm is not None])
+    if not len(differences):
+        return ""
+    first, second = touches[-1].names
+    mean = differences.mean(axis=0)
+    text = (f"差的平均（{len(differences)} 筆）  "
+            f"Δ{first} = {mean[0]:+.3f}   Δ{second} = {mean[1]:+.3f} mm")
+    if len(differences) >= 2:
+        spread = (differences.max(axis=0) - differences.min(axis=0)) * 1000.0
+        text += (f"     各筆最大 − 最小  Δ{first} {spread[0]:.0f} µm"
+                 f"   Δ{second} {spread[1]:.0f} µm")
+    return text
 
 
 def pose_lines(pose: Sequence[float | None]) -> list[str]:
@@ -206,13 +597,14 @@ class RobotMonitor(threading.Thread):
 
 class CameraWorker(threading.Thread):
     """Owns the camera: live pictures, and shots when asked. Results go to
-    events as (kind, value): live, status, settings, shot, message."""
+    events as (kind, value): live, status, settings, shot, touch, message."""
 
     def __init__(self, config: VisionConfig, robot: RobotMonitor, folder_root: str | Path,
-                 camera: Any = None) -> None:
+                 camera: Any = None, target: bool = False) -> None:
         super().__init__(name="camera", daemon=True)
         self.config = config
         self.robot = robot
+        self.target = target
         self.camera = camera if camera is not None else BaslerCamera(config.camera)
         self.events: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.live_box = (640, 480)  # set by the window
@@ -275,9 +667,8 @@ class CameraWorker(threading.Thread):
         if self._folder is None:
             self._folder = SampleFolder(self._folder_root)
         try:
-            shot = take_shot(
-                self.camera, self.robot.read_if_connected, typed, self._folder, self.config
-            )
+            shot = take_shot(self.camera, self.robot.read_if_connected, typed, self._folder,
+                             self.config, self.target)
         except RobotMoved:
             self.events.put(("message", "拍照時手臂還在動，這張沒有存，停穩後再拍一次。"))
             return
@@ -293,12 +684,17 @@ class CalibrationWindow:
 
         self.tk, self.root = tk, root
         self.worker, self.robot, self.config = worker, robot, config
+        self.target = worker.target
         self._shot_image: np.ndarray | None = None
-        self._drawn_box: tuple[int, int] | None = None
         self._photos: dict[str, Any] = {}  # tkinter drops pictures nobody references
         self._waiting = False
+        self._last_shot: Shot | None = None  # the one a touch is compared with
+        self._folder: Path | None = None
+        self._shot_text: list[str] = []
+        self._touches: list[Touch] = []
+        what = "圓心" if self.target else "孔"
 
-        root.title("校正：圓心與手臂座標")
+        root.title(f"校正：{'圓心' if self.target else '螺絲孔'}與手臂座標")
         font, big = ("Microsoft JhengHei UI", 11), ("Microsoft JhengHei UI", 12, "bold")
         root.option_add("*Font", font)
         ttk.Style(root).configure(".", font=font)
@@ -324,8 +720,22 @@ class CalibrationWindow:
         left = ttk.Frame(root)
         left.grid(row=2, column=0, sticky="nsew", padx=(10, 5), pady=8)
         left.columnconfigure(0, weight=1)
-        self.button = ttk.Button(left, text="拍照（Enter）", command=self.take, takefocus=False)
-        self.button.grid(row=0, column=0, sticky="ew", ipady=8)
+        buttons = ttk.Frame(left)
+        buttons.grid(row=0, column=0, sticky="ew")
+        buttons.columnconfigure((0, 1), weight=1, uniform="buttons")
+        self.button = ttk.Button(buttons, text="拍照（Enter）", command=self.take, takefocus=False)
+        self.button.grid(row=0, column=0, sticky="ew", ipady=8, padx=(0, 4))
+        self.touch_button = ttk.Button(buttons, text=f"手臂已移到{what}上，記錄（空白鍵）",
+                                       command=self.touch, takefocus=False)
+        self.touch_button.grid(row=0, column=1, sticky="ew", ipady=8, padx=(4, 0))
+        self.hole = tk.IntVar(value=1)
+        if not self.target:
+            choice = ttk.Frame(buttons)
+            choice.grid(row=1, column=1, sticky="w", padx=(4, 0), pady=(4, 0))
+            ttk.Label(choice, text="起子移到：").pack(side="left")
+            for number in (1, 2):
+                ttk.Radiobutton(choice, text=f"孔 {number}", variable=self.hole, value=number,
+                                takefocus=False).pack(side="left", padx=4)
         arm = ttk.LabelFrame(left, text="手臂座標（目前）")
         arm.grid(row=1, column=0, sticky="ew", pady=(8, 0))
         self.arm = tk.StringVar()
@@ -337,15 +747,22 @@ class CalibrationWindow:
             row.pack(fill="x", padx=8, pady=(0, 8))
             ttk.Label(row, text="手動輸入 X Y [Z EZ EY EX]：").pack(side="left")
             ttk.Entry(row, textvariable=self.typed).pack(side="left", fill="x", expand=True)
-        columns = (("number", "#", 45), ("x", "圓心 x (px)", 110), ("y", "圓心 y (px)", 110),
-                   ("robot_x", "手臂 X (mm)", 120), ("robot_y", "手臂 Y (mm)", 120),
-                   ("offset", "B − A (µm)", 150))
-        self.table = ttk.Treeview(left, columns=[c[0] for c in columns], show="headings",
+        self.axes = config.robot.image_axes
+        pair = "Δ{}, Δ{} (mm)".format(*axis_names(self.axes))
+        columns = [("number", "#", 45), ("pixel", f"{what} (px)", 140),
+                   ("camera", f"相機換算 {pair}", 175), ("move", f"手臂移動 {pair}", 175),
+                   ("diff", f"差 {pair}", 160)]
+        if self.target:
+            columns.append(("offset", "B − A (µm)", 130))
+        self._columns = [name for name, _, _ in columns]
+        self.table = ttk.Treeview(left, columns=self._columns, show="headings",
                                   height=5, takefocus=False)
         for name, title, width in columns:
             self.table.heading(name, text=title)
             self.table.column(name, width=width, anchor="e")
         self.table.grid(row=2, column=0, sticky="ew", pady=(8, 0))
+        self.summary = tk.StringVar()
+        ttk.Label(left, textvariable=self.summary).grid(row=3, column=0, sticky="w", pady=(6, 0))
 
         right = ttk.LabelFrame(root, text="這次拍照的結果")
         right.grid(row=2, column=1, sticky="nsew", padx=(5, 10), pady=8)
@@ -354,27 +771,67 @@ class CalibrationWindow:
             anchor="nw", padx=8, pady=6)
 
         root.bind("<Return>", lambda _event: self.take())
+        root.bind("<space>", self._space)
         root.protocol("WM_DELETE_WINDOW", self.close)
         self._poll()
+
+    def _typed_pose(self) -> tuple[bool, list[float | None] | None]:
+        """(False, None) after showing why the typed position is not valid."""
+        text = self.typed.get().strip()
+        if not text:
+            return True, None
+        try:
+            return True, parse_typed_pose(text)
+        except ValueError:
+            self.result.set("手動輸入的手臂座標格式不對：要 2 到 6 個數字，例如 512.300 -140.250")
+            return False, None
+
+    def _busy(self, text: str) -> None:
+        self._waiting = True
+        self.button.state(["disabled"])
+        self.touch_button.state(["disabled"])
+        self.result.set(text)
+
+    def _done(self) -> None:
+        self._waiting = False
+        self.button.state(["!disabled"])
+        self.touch_button.state(["!disabled"])
 
     def take(self) -> None:
         if self._waiting:
             return
-        typed, text = None, self.typed.get().strip()
-        if text:
-            try:
-                typed = parse_typed_pose(text)
-            except ValueError:
-                self.result.set("手動輸入的手臂座標格式不對：要 2 到 6 個數字，例如 512.300 -140.250")
-                return
-        if self.worker.request_shot(typed):
-            self._waiting = True
-            self.button.state(["disabled"])
-            self.result.set("拍照中…")
+        ok, typed = self._typed_pose()
+        if ok and self.worker.request_shot(typed):
+            self._busy("拍照中…")
 
-    def _shot_done(self) -> None:
-        self._waiting = False
-        self.button.state(["!disabled"])
+    def _space(self, event: Any) -> None:
+        if event.widget.winfo_class() not in ("Entry", "TEntry"):  # a space typed in X Y
+            self.touch()
+
+    def touch(self) -> None:
+        if self._waiting:
+            return
+        shot, folder = self._last_shot, self._folder
+        if shot is None or folder is None:
+            self.result.set(f"先拍一張找到{'圓' if self.target else '孔'}的照片，"
+                            "再把手臂移過去按記錄。")
+            return
+        ok, typed = self._typed_pose()
+        if not ok:
+            return
+        hole = 1 if self.target else self.hole.get()
+        self._busy("讀手臂座標中…")
+        threading.Thread(target=self._touch_thread, args=(shot, hole, typed, folder),
+                         name="touch", daemon=True).start()
+
+    def _touch_thread(self, shot: Shot, hole: int, typed: list[float | None] | None,
+                      folder: Path) -> None:
+        try:
+            event = touch_job(self.robot.read, shot, hole, typed, folder, self.config)
+        except Exception as exc:  # noqa: BLE001 - the window must not stay disabled
+            LOGGER.exception("touch")
+            event = ("message", f"錯誤：{exc}")
+        self.worker.events.put(event)
 
     def _live_resized(self, event: Any) -> None:
         self.worker.live_box = (event.width, event.height)
@@ -407,11 +864,14 @@ class CalibrationWindow:
             elif kind == "settings":
                 self.settings.set(settings_line(value))
             elif kind == "message":
-                self._shot_done()
+                self._done()
                 self.result.set(value)
             elif kind == "shot":
-                self._shot_done()
+                self._done()
                 self._add_shot(*value)
+            elif kind == "touch":
+                self._done()
+                self._add_touch(value)
         if not self.robot.configured:
             self.arm.set("沒有設定手臂（configs/config.json 的 robot.rws_url）")
         elif self.robot.pose is not None:
@@ -420,26 +880,57 @@ class CalibrationWindow:
             self.arm.set(f"手臂未連線  {self.robot.error}")
         self._after = self.root.after(UI_POLL_MS, self._poll)
 
+    def _pixel_text(self, number: int, hole: Hole) -> str:
+        text = f"{hole.x:.1f}, {hole.y:.1f}"
+        return text if self.target else f"{number}: {text}"
+
     def _add_shot(self, shot: Shot, folder: Path) -> None:
         self._shot_image = shot.image
         self._draw_shot()
         height, width = shot.image.shape[:2]
         lines = shot_lines(shot, (width, height), self.config)
         if any(value is not None for value in shot.pose):
-            lines.append("手臂   " + pose_lines(shot.pose)[0])
+            lines.append("拍照時手臂   " + pose_lines(shot.pose)[0])
         else:
-            lines.append("手臂   沒有座標")
+            lines.append("拍照時手臂   沒有座標")
+        self._last_shot = shot if shot.number is not None else None
         if shot.number is not None:
+            self._folder = folder
             lines.append(f"已存第 {shot.number} 筆：{folder}")
-            um = offset_um(shot.result, self.config.calibration)
-            x, y = shot.pose[:2]
-            self.table.insert("", 0, values=(
-                shot.number, f"{shot.result.ring.x:.2f}", f"{shot.result.ring.y:.2f}",
-                "—" if x is None else f"{x:.3f}", "—" if y is None else f"{y:.3f}",
-                "—" if um is None else f"{um[0]:+.1f}, {um[1]:+.1f}",
-            ))
+            if shot.pose[0] is not None and shot.pose[1] is not None:
+                lines.append(f"把起子移到{'圓心' if self.target else '孔'}上，"
+                             "按空白鍵或「記錄」比對手臂和相機。")
+            hole = shot.holes[0]
+            values = {
+                "number": shot.number,
+                "pixel": self._pixel_text(1, hole),
+                "camera": xy_text(to_robot(camera_mm(hole, self.config.calibration), self.axes),
+                                  signed=True),
+                "move": "—",
+                "diff": "—",
+            }
+            if self.target:
+                um = offset_um(shot.target, self.config.calibration)
+                values["offset"] = "—" if um is None else f"{um[0]:+.1f}, {um[1]:+.1f}"
+            self.table.insert("", 0, iid=str(shot.number),
+                              values=[values[name] for name in self._columns])
             self.typed.set("")  # so the next shot cannot keep an old position
+        self._shot_text = lines
         self.result.set("\n".join(lines))
+
+    def _add_touch(self, touch: Touch) -> None:
+        self._touches.append(touch)
+        iid = str(touch.sample)
+        if self.table.exists(iid):
+            self.table.set(iid, "pixel", self._pixel_text(touch.hole_number, touch.hole))
+            self.table.set(iid, "camera", xy_text(touch.expected_mm, signed=True))
+            self.table.set(iid, "move", xy_text(touch.move_mm, signed=True))
+            self.table.set(iid, "diff", xy_text(touch.difference_mm, signed=True))
+        lines = [*self._shot_text, "", *touch_lines(touch, self.target),
+                 f"已記錄：{self._folder / TOUCH_TXT}（記事本看）、{TOUCH_CSV}"]
+        self.result.set("\n".join(lines))
+        self.summary.set(summary_line(self._touches))
+        self.typed.set("")
 
     def close(self) -> None:
         self.root.after_cancel(self._after)
@@ -458,7 +949,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--config", default=str(CONFIG_PATH), help="configs/config.json")
     parser.add_argument("--output", default="results_calibration", help="capture output folder")
+    parser.add_argument("--target", action="store_true",
+                        help="find the printed ring/dot centre instead of the screw holes")
+    parser.add_argument("--report", metavar="FOLDER",
+                        help=f"only write FOLDER/{TOUCH_TXT} from its {TOUCH_CSV}, no window")
     args = parser.parse_args(argv)
+    if args.report:
+        try:
+            print(write_touch_report(args.report))
+        except (OSError, ValueError) as exc:
+            print(f"cannot write {TOUCH_TXT}: {exc}")
+            return 1
+        return 0
     setup_logging()
     try:
         config = load_config(args.config)
@@ -475,7 +977,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     root = tkinter.Tk()
     root.geometry("1560x940+40+20")
     robot = RobotMonitor(config)
-    worker = CameraWorker(config, robot, args.output)
+    worker = CameraWorker(config, robot, args.output, target=args.target)
     CalibrationWindow(root, worker, robot, config)
     robot.start()
     worker.start()

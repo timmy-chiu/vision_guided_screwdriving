@@ -249,6 +249,12 @@ class TargetConfig:
 
 
 RWS_COORDINATES = ("Base", "World", "Tool", "Wobj")
+ROBOT_AXES = ("+X", "-X", "+Y", "-Y", "+Z", "-Z")
+
+
+def robot_axis(name: str) -> tuple[int, float]:
+    """'+X'..'-Z' -> (0, 1, 2 for X, Y, Z; sign +1.0 or -1.0)."""
+    return "XYZ".index(name[1]), 1.0 if name[0] == "+" else -1.0
 
 
 @dataclass(frozen=True)
@@ -266,6 +272,17 @@ class RobotConfig:
     wobj: str = "wobj0"
     coordinate: str = "Base"  # frame the position is given in
     verify_tls: bool = False  # controllers ship a self-signed certificate
+    # Robot direction of the picture's right (image x) and down (image y):
+    # moving the arm that way moves the view that way, so a hole in the
+    # picture moves the opposite way. The third axis is the viewing direction.
+    # calibration_gui.py compares the arm move with the camera along these.
+    image_x_axis: str = "+X"
+    image_y_axis: str = "+Y"
+
+    @property
+    def image_axes(self) -> tuple[tuple[int, float], tuple[int, float]]:
+        """robot_axis() of image x and of image y."""
+        return robot_axis(self.image_x_axis), robot_axis(self.image_y_axis)
 
     def __post_init__(self) -> None:
         _require([
@@ -286,6 +303,10 @@ class RobotConfig:
             (self.coordinate in RWS_COORDINATES,
              f"robot.coordinate must be one of {list(RWS_COORDINATES)}"),
             (isinstance(self.verify_tls, bool), "robot.verify_tls must be true or false"),
+            (self.image_x_axis in ROBOT_AXES and self.image_y_axis in ROBOT_AXES,
+             f"robot.image_x_axis/image_y_axis must be one of {list(ROBOT_AXES)}"),
+            (str(self.image_x_axis)[-1:] != str(self.image_y_axis)[-1:],
+             "robot.image_x_axis and image_y_axis must be different robot axes"),
         ])
 
 
