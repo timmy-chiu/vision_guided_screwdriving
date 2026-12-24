@@ -1,4 +1,5 @@
 import csv
+import math
 import queue
 import tempfile
 import unittest
@@ -17,6 +18,8 @@ from calibration_gui import (
     Shot,
     main,
     make_touch,
+    remaining_text,
+    screw_target,
     pose_lines,
     scaled,
     settings_line,
@@ -36,6 +39,9 @@ CONFIG = VisionConfig(calibration=Calibration(0.0044, 0.0044))
 # The camera looks along robot X; picture right is robot -Y, picture down -Z.
 TURNED = RobotConfig(image_x_axis="-Y", image_y_axis="-Z")
 AXES = VisionConfig(calibration=Calibration(0.0044, 0.0044), robot=TURNED)
+OFFSET = VisionConfig(calibration=Calibration(0.0044, 0.0044),
+                      robot=RobotConfig(image_x_axis="-Y", image_y_axis="-Z",
+                                        tool_offset_mm=[50.0, 0.25, 78.0]))
 POSE = RobotPose(512.3, -140.25, 80, 0, 0, 180)
 PICTURE = np.zeros((600, 800, 3), np.uint8)
 SHOT_POSE = [290.0, 143.0, 783.0, 0.0, 0.0, 180.0]
@@ -315,6 +321,64 @@ class TouchTests(unittest.TestCase):
             summary_line(touches),
             "差的平均（2 筆）  ΔY = -29.140   ΔZ = +11.292 mm     各筆最大 − 最小  ΔY 40 µm   ΔZ 144 µm",
         )
+
+
+class ScrewTargetTests(unittest.TestCase):
+    """Hole 1 at (200, 310) px = (0.88, 1.364) mm = robot Y -0.88, Z -1.364."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def test_target_is_arm_plus_camera_plus_offset(self):
+        target = screw_target(SHOT_POSE, hole(200, 310), OFFSET)
+        np.testing.assert_allclose(target, [340.0, 142.37, 859.636, 0.0, 0.0, 180.0])
+        self.assertIsNone(screw_target(SHOT_POSE, hole(200, 310), AXES))  # no offset
+        self.assertIsNone(screw_target([1.0, 2.0] + [None] * 4, hole(200, 310), OFFSET))
+        text = "\n".join(shot_lines(saved_shot(), (800, 600), OFFSET))
+        self.assertIn("要鎖的座標   X = 340.000   Y = 142.370   Z = 859.636 mm", text)
+        self.assertIn("沒有設定 robot.tool_offset_mm",
+                      "\n".join(shot_lines(saved_shot(), (800, 600), AXES)))
+
+    def test_remaining_while_jogging(self):
+        shot = saved_shot()
+        self.assertEqual(remaining_text(shot, 2, [330.0, 140.0, 850.0], OFFSET),
+                         "到第 1 張孔 2 要鎖的位置還差   X = +10.000   Y = +0.610   Z = +9.680 mm")
+        there = remaining_text(shot, 1, [340.005, 142.365, 859.64], OFFSET)
+        self.assertTrue(there.endswith("（已到位）"), there)
+        self.assertEqual(remaining_text(shot, 1, [330.0, 140.0, 850.0], AXES), "")
+
+    def test_record_shows_actual_minus_predicted(self):
+        kind, touch = touch_job(lambda: None, saved_shot(), 1, [340.1, 142.27, 859.536, 0, 0, 180],
+                                self.root, OFFSET, pause=lambda: None)
+        self.assertEqual(kind, "touch")
+        np.testing.assert_allclose(touch.miss_mm, [0.1, -0.1, -0.1], atol=1e-9)
+        self.assertAlmostEqual(touch.miss_distance_mm, math.hypot(0.1, 0.1))  # Y Z only
+        text = "\n".join(touch_lines(touch))
+        self.assertIn("預測要鎖   X = 340.000   Y = 142.370   Z = 859.636 mm", text)
+        self.assertIn("實際 − 預測   X = +0.100   Y = -0.100   Z = -0.100 mm（YZ 平面距離 0.141 mm）",
+                      text)
+        with (self.root / TOUCH_CSV).open(encoding="utf-8-sig") as file:
+            row = next(csv.DictReader(file))
+        self.assertEqual([row[key] for key in ("target_x", "target_z", "miss_x", "miss_y")],
+                         ["340.000000", "859.636000", "0.100000", "-0.100000"])
+        lines = (self.root / TOUCH_TXT).read_text(encoding="utf-8-sig").splitlines()
+        self.assertIn("預測要鎖　    340.000    142.370    859.636", lines)
+        self.assertIn("實際減預測     +0.100     -0.100     -0.100", lines)
+        self.assertIn("誤差平均　     +0.100     -0.100     -0.100", lines)
+        # The offset that would have hit it: the X move, and Y Z of arm move - camera.
+        self.assertIn("建議 robot.tool_offset_mm = [50.100, 0.150, 77.900]", lines)
+
+    def test_without_offset_no_prediction(self):
+        kind, touch = touch_job(lambda: None, saved_shot(), 1,
+                                [340.1, 142.27, 859.536] + [None] * 3, self.root, AXES,
+                                pause=lambda: None)
+        self.assertIsNone(touch.miss_mm)
+        self.assertNotIn("預測", "\n".join(touch_lines(touch)))
+        text = (self.root / TOUCH_TXT).read_text(encoding="utf-8-sig")
+        self.assertNotIn("預測要鎖　", text)
+        self.assertIn("建議 robot.tool_offset_mm = [50.100, 0.150, 77.900]", text)
 
 
 class DisplayTests(unittest.TestCase):

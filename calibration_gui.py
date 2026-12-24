@@ -21,6 +21,12 @@ When the axes and the scale are right, the difference is the same for every
 hole: the offset from the camera origin to the tool. Each record is one row
 of touch.csv next to samples.csv; touch.txt shows the same for Notepad.
 
+With robot.tool_offset_mm set (touch.txt suggests it), each hole also gets
+the position to screw at: arm at the shot + camera along those axes +
+tool_offset_mm, with the tool angles of the shot. While the arm is jogged
+there by hand the window shows how far it still is; a record then also shows
+actual - predicted.
+
 With --target the printed ring/dot centre is found instead of the screw holes,
 with the ink mark and B - A, as calibration_capture.py --target does.
 
@@ -73,6 +79,7 @@ ROBOT_POLL_S = 0.5
 ROBOT_RETRY_S = 5.0  # after a failed read, which can take seconds to time out
 SETTINGS_POLL_S = 2.0
 TOUCH_PAUSE_S = 0.2  # between the two readings that show the arm stands still
+ARRIVED_MM = 0.01  # closer than this to the screw position on every axis: there
 UI_POLL_MS = 40
 _CROSS = (0, 200, 255)
 
@@ -85,6 +92,7 @@ TOUCH_FIELDS = (
     "arm_x", "arm_y", "arm_z", "arm_ez", "arm_ey", "arm_ex",
     "move_x", "move_y", "move_z", "expect_x", "expect_y", "expect_z",
     "diff_x", "diff_y", "diff_z",
+    "target_x", "target_y", "target_z", "miss_x", "miss_y", "miss_z",
 )
 _POSE_KEYS = ("x", "y", "z", "ez", "ey", "ex")
 AXIS_NAMES = "XYZ"
@@ -147,6 +155,21 @@ def to_robot(camera: Sequence[float] | None, axes: Axes) -> tuple[float, float] 
     return (axes[0][1] * camera[0], axes[1][1] * camera[1])
 
 
+def screw_target(pose: Sequence[float | None], hole: Hole,
+                 config: VisionConfig) -> list[float] | None:
+    """Where to screw the hole seen from pose: X Y Z = arm at the picture +
+    camera along image_x/y_axis + robot.tool_offset_mm; the tool angles of the
+    picture. None without tool_offset_mm, calibration or the arm X Y Z."""
+    offset = config.robot.tool_offset_mm
+    camera = camera_mm(hole, config.calibration)
+    if offset is None or camera is None or any(value is None for value in pose[:3]):
+        return None
+    target = [pose[index] + offset[index] for index in range(3)]
+    for (index, sign), value in zip(config.robot.image_axes, camera):
+        target[index] += sign * value
+    return target + list(pose[3:6])
+
+
 def axis_names(axes: Axes) -> tuple[str, str]:
     return AXIS_NAMES[axes[0][0]], AXIS_NAMES[axes[1][0]]
 
@@ -175,9 +198,19 @@ def shot_lines(shot: Shot, size: tuple[int, int], config: VisionConfig) -> list[
             move = to_robot(mm, axes)
             lines.append(f"        相機座標   x = {mm[0]:.3f}   y = {mm[1]:.3f} mm"
                          f"   → 手臂 Δ{first} {move[0]:+.3f}   Δ{second} {move[1]:+.3f}")
+        target = screw_target(shot.pose, hole, config)
+        if target is not None:
+            lines.append(f"        要鎖的座標   {xyz_text(target)}")
     if not calibration.calibrated:
         lines.append("calibration 沒有設定 mm_per_pixel，算不出相機座標（mm）")
+    elif config.robot.tool_offset_mm is None:
+        lines.append("沒有設定 robot.tool_offset_mm，算不出要鎖的座標")
     return lines
+
+
+def xyz_text(values: Sequence[float], signed: bool = False) -> str:
+    spec = "+.3f" if signed else ".3f"
+    return "   ".join(f"{name} = {value:{spec}}" for name, value in zip(AXIS_NAMES, values)) + " mm"
 
 
 def _target_lines(result: TargetResult, size: tuple[int, int],
@@ -222,6 +255,20 @@ class Touch:
     shot_pose: list[float | None]
     arm_pose: list[float | None]
     axes: Axes  # robot axis and sign of image x, image y
+    target: list[float] | None = None  # screw_target() at the shot
+
+    @property
+    def miss_mm(self) -> list[float] | None:
+        """Where the arm is - where the screw was worked out to be, X Y Z."""
+        if self.target is None or any(value is None for value in self.arm_pose[:3]):
+            return None
+        return [self.arm_pose[index] - self.target[index] for index in range(3)]
+
+    @property
+    def miss_distance_mm(self) -> float | None:
+        """Length of the miss in the picture plane (the viewing axis left out)."""
+        miss = self.miss_mm
+        return None if miss is None else math.hypot(*(miss[index] for index, _ in self.axes))
 
     def robot_move(self, index: int) -> float | None:
         """Arm position now - at the shot along robot X, Y or Z (0, 1, 2)."""
@@ -281,7 +328,7 @@ def make_touch(shot: Shot, hole_number: int, arm_pose: Sequence[float | None],
         raise ValueError(f"沒有手臂 {names} 座標")
     hole = shot.holes[hole_number - 1]
     return Touch(shot.number, hole_number, hole, camera_mm(hole, config.calibration),
-                 list(shot.pose), list(arm_pose), axes)
+                 list(shot.pose), list(arm_pose), axes, screw_target(shot.pose, hole, config))
 
 
 def touch_row(touch: Touch) -> dict[str, str]:
@@ -312,6 +359,10 @@ def touch_row(touch: Touch) -> dict[str, str]:
     ):
         row[f"expect_{_POSE_KEYS[index]}"] = text(expected, 6)
         row[f"diff_{_POSE_KEYS[index]}"] = text(difference, 6)
+    target, miss = touch.target or [None] * 3, touch.miss_mm or [None] * 3
+    for index, key in enumerate(_POSE_KEYS[:3]):
+        row[f"target_{key}"] = text(target[index], 6)
+        row[f"miss_{key}"] = text(miss[index], 6)
     return row
 
 
@@ -363,8 +414,11 @@ def touch_report(rows: Sequence[dict[str, str]], folder: str | Path) -> str:
         "單位　　mm，角度是度",
         "手臂移動 = 移到孔上 − 拍照時；相機換算 = 相機座標換成手臂方向的移動量；",
         "差值 = 手臂移動 − 相機換算（軸向和 mm_per_pixel 都對時，每一筆都一樣）",
+        "預測要鎖 = 拍照時手臂 + 相機換算 + robot.tool_offset_mm；實際減預測 = 移到孔上 − 預測要鎖",
         f"這個檔由 {TOUCH_CSV} 產生，每記錄一筆就重寫一次。",
     ]
+    depth_index = "XYZ".index(depth)
+    offsets, misses = [], []
     header = _label() + "".join(f"{name:>{_COLUMN}}" for name in ("X", "Y", "Z", "EZ", "EY", "EX"))
     differences = []
     for number, row in enumerate(rows, 1):
@@ -393,6 +447,18 @@ def touch_report(rows: Sequence[dict[str, str]], folder: str | Path) -> str:
             _label("相機換算") + _columns([_number(row, f"expect_{key}") for key in "xyz"], True),
             _label("差值") + _columns([_number(row, f"diff_{key}") for key in "xyz"], True),
         ]
+        target = [_number(row, f"target_{key}") for key in "xyz"]
+        miss = [_number(row, f"miss_{key}") for key in "xyz"]
+        if None not in target:
+            lines.append(_label("預測要鎖") + _columns(target))
+        if None not in miss:
+            lines.append(_label("實際減預測") + _columns(miss, True))
+            misses.append(miss)
+        # What tool_offset_mm would have made this one exact.
+        offset = [_number(row, f"diff_{key}") for key in "xyz"]
+        offset[depth_index] = _number(row, f"move_{depth.lower()}")
+        if None not in offset:
+            offsets.append(offset)
         before = [_number(row, f"shot_{key}") for key in ("ez", "ey", "ex")]
         after = [_number(row, f"arm_{key}") for key in ("ez", "ey", "ex")]
         if None not in before and None not in after:
@@ -417,6 +483,16 @@ def touch_report(rows: Sequence[dict[str, str]], folder: str | Path) -> str:
         ]
         if len(differences) >= 2:
             lines.append(_label("最大減最小") + _columns(spread))
+        if misses:
+            lines.append(_label("誤差平均") + _columns(np.mean(misses, axis=0).tolist(), True))
+        if offsets:
+            suggested = ", ".join(f"{value:.3f}" for value in np.mean(offsets, axis=0))
+            lines += [
+                "",
+                f"建議 robot.tool_offset_mm = [{suggested}]",
+                f"（{depth} 用手臂移動的平均，其餘兩軸用差值平均；"
+                "誤差平均是用當時的 tool_offset_mm 預測的結果）",
+            ]
     return "\n".join(lines) + "\n"
 
 
@@ -486,10 +562,29 @@ def touch_lines(touch: Touch, on_target: bool = False) -> list[str]:
             first, expected[0], second, expected[1]))
         lines.append("差（手臂 − 相機）   Δ{} = {:+.3f}   Δ{} = {:+.3f} mm".format(
             first, difference[0], second, difference[1]))
+    if touch.miss_mm is not None:
+        lines.append(f"預測要鎖   {xyz_text(touch.target)}")
+        lines.append(f"實際 − 預測   {xyz_text(touch.miss_mm, signed=True)}"
+                     f"（{first}{second} 平面距離 {touch.miss_distance_mm:.3f} mm）")
     angle = touch.angle_change_deg
     if angle is not None and angle > MAX_ANGLE_SPREAD_DEG:
         lines.append(f"⚠ 工具角度和拍照時差了 {angle:.2f}°，差值包含轉動造成的位移")
     return lines
+
+
+def remaining_text(shot: Shot, hole_number: int, arm_pose: Sequence[float | None],
+                   config: VisionConfig, on_target: bool = False) -> str:
+    """How far the arm still is from the screw position of one hole of the
+    shot (empty when that cannot be worked out)."""
+    target = screw_target(shot.pose, shot.holes[hole_number - 1], config)
+    if target is None or any(value is None for value in arm_pose[:3]):
+        return ""
+    left = [target[index] - arm_pose[index] for index in range(3)]
+    where = "圓心" if on_target else f"孔 {hole_number} "
+    text = f"到第 {shot.number} 張{where}要鎖的位置還差   {xyz_text(left, signed=True)}"
+    if max(abs(value) for value in left) < ARRIVED_MM:
+        text += "（已到位）"
+    return text
 
 
 def summary_line(touches: Sequence[Touch]) -> str:
@@ -741,6 +836,9 @@ class CalibrationWindow:
         self.arm = tk.StringVar()
         ttk.Label(arm, textvariable=self.arm, justify="left", wraplength=680).pack(
             anchor="w", padx=8, pady=6)
+        self.remaining = tk.StringVar()  # to the screw position, while jogging there
+        ttk.Label(arm, textvariable=self.remaining, font=big, foreground="#0050a0",
+                  justify="left", wraplength=680).pack(anchor="w", padx=8, pady=(0, 6))
         self.typed = tk.StringVar()
         if not robot.configured:
             row = ttk.Frame(arm)
@@ -878,7 +976,15 @@ class CalibrationWindow:
             self.arm.set("\n".join(pose_lines(pose_values(self.robot.pose))))
         else:
             self.arm.set(f"手臂未連線  {self.robot.error}")
+        self.remaining.set(self._remaining_text())
         self._after = self.root.after(UI_POLL_MS, self._poll)
+
+    def _remaining_text(self) -> str:
+        shot, pose = self._last_shot, self.robot.pose
+        if shot is None or not shot.holes or pose is None:
+            return ""
+        number = 1 if self.target else min(self.hole.get(), len(shot.holes))
+        return remaining_text(shot, number, pose_values(pose), self.config, self.target)
 
     def _pixel_text(self, number: int, hole: Hole) -> str:
         text = f"{hole.x:.1f}, {hole.y:.1f}"
@@ -897,7 +1003,10 @@ class CalibrationWindow:
         if shot.number is not None:
             self._folder = folder
             lines.append(f"已存第 {shot.number} 筆：{folder}")
-            if shot.pose[0] is not None and shot.pose[1] is not None:
+            if screw_target(shot.pose, shot.holes[0], self.config) is not None:
+                lines.append("照「要鎖的座標」手動移過去，看起子有沒有對準；"
+                             "對準後按空白鍵或「記錄」，會算出實際 − 預測。")
+            elif shot.pose[0] is not None and shot.pose[1] is not None:
                 lines.append(f"把起子移到{'圓心' if self.target else '孔'}上，"
                              "按空白鍵或「記錄」比對手臂和相機。")
             hole = shot.holes[0]

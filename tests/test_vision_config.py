@@ -54,6 +54,9 @@ class ConfigFileTests(unittest.TestCase):
             "robot": {"image_x_axis": "-Y", "image_y_axis": "-Z"},
         })).robot
         self.assertEqual(turned.image_axes, ((1, -1.0), (2, -1.0)))
+        self.assertIsNone(robot.tool_offset_mm)
+        offset = load_config(self.write({"robot": {"tool_offset_mm": [50.162, 0.251, -78]}}))
+        self.assertEqual(offset.robot.tool_offset_mm, [50.162, 0.251, -78])
 
     def test_target_section(self):
         target = load_config(self.write({"target": {"ink_min_blue": 20, "ink_min_area_px": 200}})).target
@@ -101,6 +104,9 @@ class ConfigFileTests(unittest.TestCase):
             {"robot": {"image_x_axis": "Y"}},  # sign missing
             {"robot": {"image_x_axis": "-y"}},
             {"robot": {"image_x_axis": "-Y", "image_y_axis": "+Y"}},  # same axis
+            {"robot": {"tool_offset_mm": [50.0, 0.25]}},
+            {"robot": {"tool_offset_mm": [50.0, 0.25, "78"]}},
+            {"robot": {"tool_offset_mm": 78.0}},
             {"target": {"min_diameter_fraction": 0.5, "max_diameter_fraction": 0.4}},
             {"target": {"max_diameter_fraction": 1.5}},
             {"target": {"ink_min_blue": 0}},

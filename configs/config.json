@@ -51,7 +51,8 @@
     "coordinate": "Base",
     "verify_tls": false,
     "image_x_axis": "-Y",
-    "image_y_axis": "-Z"
+    "image_y_axis": "-Z",
+    "tool_offset_mm": [49.746, 0.442, 78.218]
   },
   "target": {
     "min_diameter_fraction": 0.03,

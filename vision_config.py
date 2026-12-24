@@ -10,6 +10,7 @@ cannot be silently ignored.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -278,6 +279,11 @@ class RobotConfig:
     # calibration_gui.py compares the arm move with the camera along these.
     image_x_axis: str = "+X"
     image_y_axis: str = "+Y"
+    # Robot X, Y, Z (mm) from the camera origin (calibration.origin_x/y_px)
+    # at the picture pose to where the screw goes, as touch.txt suggests it:
+    # screw = arm at the picture + camera along image_x/y_axis + this.
+    # null: no screw position is worked out.
+    tool_offset_mm: list[float] | None = None
 
     @property
     def image_axes(self) -> tuple[tuple[int, float], tuple[int, float]]:
@@ -307,6 +313,12 @@ class RobotConfig:
              f"robot.image_x_axis/image_y_axis must be one of {list(ROBOT_AXES)}"),
             (str(self.image_x_axis)[-1:] != str(self.image_y_axis)[-1:],
              "robot.image_x_axis and image_y_axis must be different robot axes"),
+            (self.tool_offset_mm is None
+             or (isinstance(self.tool_offset_mm, (list, tuple))
+                 and len(self.tool_offset_mm) == 3
+                 and all(_is_number(value) and math.isfinite(value)
+                         for value in self.tool_offset_mm)),
+             "robot.tool_offset_mm must be null or 3 numbers (robot X, Y, Z in mm)"),
         ])
 
 
