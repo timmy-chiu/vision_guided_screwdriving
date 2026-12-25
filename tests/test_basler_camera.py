@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from basler_camera import BaslerCamera, CameraError, list_cameras
+from basler_camera import GRAB_ATTEMPTS, BaslerCamera, CameraError, list_cameras
 from vision_config import CameraConfig
 
 
@@ -348,14 +348,29 @@ class BaslerCameraTests(unittest.TestCase):
         camera, fake = self.open()
         with self.assertRaisesRegex(CameraError, "grab_timeout_ms"):
             camera.grab()  # nothing arrives
-        failed = FakeResult(ok=False)
-        fake.results.append(failed)
-        with self.assertRaisesRegex(CameraError, "simulated"):
-            camera.grab()
-        self.assertTrue(failed.released)
+        self.assertEqual(fake.triggers, 1)  # only incomplete pictures are taken again
         fake.results.append(FakeResult(image=np.zeros((4, 6), np.uint8)))
         with self.assertRaisesRegex(CameraError, "BGR"):
             camera.grab()
+
+    def test_incomplete_picture_is_taken_again(self):
+        camera, fake = self.open()
+        failed = FakeResult(ok=False)
+        fake.results += [failed, FakeResult(image=bgr(5))]
+        with self.assertLogs("basler_camera", "WARNING"):
+            self.assertEqual(int(camera.grab()[0, 0, 0]), 5)
+        self.assertEqual(fake.triggers, 2)
+        self.assertTrue(failed.released)
+
+    def test_gives_up_when_every_picture_is_incomplete(self):
+        camera, fake = self.open()
+        failed = [FakeResult(ok=False) for _ in range(GRAB_ATTEMPTS)]
+        fake.results += failed
+        with self.assertLogs("basler_camera", "WARNING"), \
+                self.assertRaisesRegex(CameraError, "simulated.*in a row"):
+            camera.grab()
+        self.assertEqual(fake.triggers, GRAB_ATTEMPTS)
+        self.assertTrue(all(result.released for result in failed))
 
     def test_grab_when_unplugged(self):
         camera, fake = self.open()

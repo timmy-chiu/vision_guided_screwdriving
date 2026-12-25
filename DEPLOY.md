@@ -12,7 +12,7 @@
 
 1. 這台電腦在 PLC 網段要用哪個 IP。網段是 172.16.12.0/24，不可和其他設備重複：172.16.12.1 是 PLC，172.16.12.12 是原機。
 2. 這台要連哪一台 PLC。預設是 `opc.tcp://172.16.12.1:4840`，機台的 PLC 位址不同時，要拿到正確位址。
-3. 什麼時候可以做第 8 步的驗收。驗收時同一台 PLC 不可有其他電腦連著（原機目前也在跑 `flow_test_runner.py` 連 172.16.12.1），PLC 也不可在生產，因為測試程式每次觸發都回傳固定點位。
+3. 什麼時候可以做第 8 步的驗收。驗收時同一台 PLC 不可有其他電腦連著（原機登入後會自動執行視覺程式，連 172.16.12.1），PLC 也不可在生產，因為測試程式每次觸發都回傳固定點位。
 4. 相機接好了沒有、是哪一型。正式相機是 Basler a2A3536-9gcPRO，測試用 acA2500-14gc。
 
 ## 部署步驟
@@ -156,7 +156,7 @@ python -m pip install asyncua==2.2.0 numpy==2.5.5 opencv-python-headless==5.1.0.
 python -m unittest discover -s tests -t .
 ```
 
-版本號與原機相同；`requirements.txt` 只限範圍，會裝到較新的版本。單元測試要全部 OK（2026-12-24 是 148 個）；範例影像 image/*.bmp 沒放在 GitHub，所以會有 1 個 skipped，屬正常。GitHub 專案是公開的，clone 不需要登入。套件裝在系統 Python 即可；要用虛擬環境的話，一定要建在專案裡、名稱 `.venv`，`start_vision.bat` 會自動用它。`pypylon` 已內含 pylon 執行檔，不必另裝 pylon。
+版本號與原機相同；`requirements.txt` 只限範圍，會裝到較新的版本。單元測試要全部 OK（2026-12-25 是 158 個）；範例影像 image/*.bmp 沒放在 GitHub，所以會有 1 個 skipped，屬正常。GitHub 專案是公開的，clone 不需要登入。套件裝在系統 Python 即可；要用虛擬環境的話，一定要建在專案裡、名稱 `.venv`，`start_vision.bat` 會自動用它。`pypylon` 已內含 pylon 執行檔，不必另裝 pylon。
 
 ### 6. PLC 設定與連線
 
@@ -175,7 +175,7 @@ python vision_runner.py --list-cameras
 python vision_runner.py --snap
 ```
 
-第一行要列出相機的型號、序號、IP；第二行拍一張並找孔，原圖和標註圖存在 `results_snap/`，請使用者看標註圖確認孔位正確。相機型號、鏡頭、工作距離與原機不同時，要請使用者重新標定 `configs/config.json` 的 `calibration`，並確認 `detector.min_radius_fraction`／`max_radius_fraction` 仍涵蓋孔徑（細節見 README）。曝光和白平衡由 `configs/config.json` 的 `camera` 決定（acA2500-14gc 的值），同型號相機不必另外設定；型號或燈光不同時，要請使用者重調並填回（步驟見 README 的 `camera`）。相機還沒接就跳過這步，在回報裡寫明。
+第一行要列出相機的型號、序號、IP；第二行拍一張並找孔，原圖和標註圖存在 `results_snap/`，請使用者看標註圖確認孔位正確。相機型號、鏡頭、工作距離與原機不同時，要請使用者重新標定 `configs/config.json` 的 `calibration`；手臂、相機或起子的安裝，或拍照時的工具角度與原機不同時，`robot.tool_offset_mm` 也要重新校正。並確認 `detector.min_radius_fraction`／`max_radius_fraction` 仍涵蓋孔徑（細節見 README）。曝光和白平衡由 `configs/config.json` 的 `camera` 決定（acA2500-14gc 的值），同型號相機不必另外設定；型號或燈光不同時，要請使用者重調並填回（步驟見 README 的 `camera`）。相機還沒接就跳過這步，在回報裡寫明。
 
 ### 8. 驗收
 
@@ -183,7 +183,7 @@ python vision_runner.py --snap
 
 ### 9. 開機自動執行
 
-執行 `cmd /c "scripts\install_autostart.bat < nul"`（批次檔最後有 `pause`，`< nul` 讓它不會停住）。它不需系統管理員權限，會在目前使用者的「啟動」資料夾建立捷徑，並關閉插電時的睡眠與休眠，下次登入生效。`start_vision.bat` 目前的 `ENTRY=flow_test_runner.py` 是流程測試；相機和標定都確認後，經使用者同意再改成 `ENTRY=vision_runner.py`，正式生產才會真的拍照找孔。
+執行 `cmd /c "scripts\install_autostart.bat < nul"`（批次檔最後有 `pause`，`< nul` 讓它不會停住）。它不需系統管理員權限，會在目前使用者的「啟動」資料夾建立捷徑，並關閉插電時的睡眠與休眠，下次登入生效。`start_vision.bat` 目前是正式流程 `ENTRY=vision_runner.py`，登入後就會依 PLC 觸發拍照，並把手臂要移動的差值送給 PLC。這台的相機和標定還沒確認前，先把它改成流程測試 `ENTRY=flow_test_runner.py` 再安裝；確認後，經使用者同意再改回來。
 
 ## 回報給使用者
 

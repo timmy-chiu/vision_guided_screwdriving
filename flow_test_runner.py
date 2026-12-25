@@ -2,7 +2,7 @@
 
 Edit configs/test_config.json while it runs; the file is re-read on every trigger.
   poses             INT values written to Pose.X/Y exactly as given
-                    (1 = plc.position_unit_mm of configs/config.json, i.e. 0.001 mm)
+                    (1 = plc.position_unit_mm of configs/config.json, i.e. 0.01 mm)
   pose_count        1 or 2 -> valid result with the first N poses
                     0      -> invalid result with error_code (simulates "no holes")
   process_delay_ms  simulated processing time
@@ -46,7 +46,7 @@ class FlowTestConfig:
 
 def _plc_int(value: Any) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"pose values must be integers (1 = 0.001 mm), got {value!r}")
+        raise ValueError(f"pose values must be integers (1 = plc.position_unit_mm), got {value!r}")
     if not INT16_MIN <= value <= INT16_MAX:
         raise ValueError(f"pose value {value} is outside the PLC INT range")
     return value
@@ -116,7 +116,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--config", default=str(TEST_CONFIG_PATH))
     parser.add_argument(
-        "--vision-config", default=str(CONFIG_PATH), help="plc.position_unit_mm source"
+        "--vision-config", default=str(CONFIG_PATH), help="source of the plc settings"
     )
     parser.add_argument("--log-dir", default=str(LOG_DIR), help="daily log files go here")
     args = parser.parse_args()
@@ -124,7 +124,8 @@ def main() -> int:
     setup_logging(args.log_dir)
     disable_console_quick_edit()
     config = load_test_config(args.config)
-    unit_mm = load_config(args.vision_config).plc.position_unit_mm
+    plc = load_config(args.vision_config).plc
+    unit_mm = plc.position_unit_mm
     LOGGER.info(
         "fixed poses: pose_count=%s poses(PLC INT)=%s, 1 = %s mm (Ctrl+C to stop)",
         config.pose_count, list(config.poses[: config.pose_count]), unit_mm,
@@ -133,6 +134,7 @@ def main() -> int:
         OpcUaClient(config.opcua_config),
         FixedPoseProvider(args.config, unit_mm=unit_mm),
         unit_mm=unit_mm,
+        wait_for_running=plc.wait_for_running,
     )
     try:
         cycle.run()

@@ -1,7 +1,8 @@
 """PLC trigger loop: CCDTrigger=1 -> capture -> CCDTrigger=0 -> locate -> VisionResult.
 
 Handshake with the PLC:
-  1. PLC sets CCDTrigger=1 (only acted on while Equipment_status is RUNNING).
+  1. PLC sets CCDTrigger=1 (only acted on while Equipment_status is RUNNING,
+     unless plc.wait_for_running is false).
   2. PC takes the picture, then writes CCDTrigger=0.
   3. PC locates the holes, writes VisionResult and sets Valid=True last.
   4. PLC reads the result and clears Valid to 0.
@@ -68,7 +69,7 @@ class PoseProvider(Protocol):
         """Take one picture; the result is passed to locate() unchanged."""
 
     def locate(self, frame: Any) -> Sequence[tuple[float, float]]:
-        """Return 1..2 hole positions (X, Y) in mm, in Pose[0], Pose[1] order."""
+        """Return Pose X, Y in mm of 1..2 holes, in Pose[0], Pose[1] order."""
 
 
 @dataclass(frozen=True)
@@ -88,13 +89,17 @@ class VisionCycle:
         provider: PoseProvider,
         *,
         unit_mm: float = DEFAULT_POSITION_UNIT_MM,
+        wait_for_running: bool = True,
         heartbeat_interval_seconds: float = 1.0,
     ) -> None:
         """unit_mm: Pose X/Y are written as INT counts of this many mm
-        (plc.position_unit_mm in configs/config.json)."""
+        (plc.position_unit_mm in configs/config.json).
+        wait_for_running: hold a trigger until the PLC is RUNNING; False
+        ignores Equipment_status (plc.wait_for_running, tests only)."""
         self.client = client
         self.provider = provider
         self.unit_mm = unit_mm
+        self.wait_for_running = wait_for_running
         self.heartbeat = Heartbeat(client, heartbeat_interval_seconds)
         self.cycle_count = 0
         self.pending: CycleResult | None = None
@@ -105,19 +110,21 @@ class VisionCycle:
 
     # ---- one step, used by run() and by the unit tests -------------------
     def poll_once(self) -> CycleResult | None:
-        """Read the PLC once; on CCDTrigger=1 while PLC is RUNNING, process and commit."""
+        """Read the PLC once; on CCDTrigger=1 while PLC is RUNNING (or whatever
+        its status with wait_for_running off), process and commit."""
         if self.pending is not None:
             self._commit(self.pending)
 
         if int(self.client.read("ccd_trigger")) != 1:
             self._trigger_held = False
             return None
-        plc_status = int(self.client.read("equipment_status"))
-        if plc_status != EquipmentStatus.RUNNING:
-            if not self._trigger_held:
-                LOGGER.info("CCDTrigger=1 but PLC status=%s, waiting for RUNNING", plc_status)
-                self._trigger_held = True
-            return None
+        if self.wait_for_running:
+            plc_status = int(self.client.read("equipment_status"))
+            if plc_status != EquipmentStatus.RUNNING:
+                if not self._trigger_held:
+                    LOGGER.info("CCDTrigger=1 but PLC status=%s, waiting for RUNNING", plc_status)
+                    self._trigger_held = True
+                return None
         self._trigger_held = False
 
         self.cycle_count += 1
@@ -226,6 +233,11 @@ class VisionCycle:
         stop = stop_event or threading.Event()
         poll_s = self.client.config.polling_interval_ms / 1000
         reconnect_s = self.client.config.reconnect_interval_ms / 1000
+        if not self.wait_for_running:
+            LOGGER.warning(
+                "TEST SETTING plc.wait_for_running=false: triggers are served "
+                "whatever the PLC Equipment_status is"
+            )
         self.heartbeat.start()
         try:
             while not stop.is_set():

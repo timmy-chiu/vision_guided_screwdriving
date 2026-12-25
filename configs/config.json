@@ -1,7 +1,8 @@
 {
   "plc": {
-    "position_unit_mm": 0.001,
-    "pose1_side": "left"
+    "position_unit_mm": 0.01,
+    "pose1_side": "left",
+    "wait_for_running": false
   },
   "calibration": {
     "mm_per_pixel_x": 0.0044,
@@ -37,7 +38,7 @@
     "grab_timeout_ms": 3000
   },
   "images": {
-    "save": "failed",
+    "save": "all",
     "directory": "captures",
     "keep_days": 14
   },
@@ -52,7 +53,7 @@
     "verify_tls": false,
     "image_x_axis": "-Y",
     "image_y_axis": "-Z",
-    "tool_offset_mm": [49.746, 0.442, 78.218]
+    "tool_offset_mm": [50.231, 4.558, 78.073]
   },
   "target": {
     "min_diameter_fraction": 0.03,

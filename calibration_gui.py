@@ -13,7 +13,7 @@ and compared with the shot, along the robot axes of the picture
 (robot.image_x_axis / image_y_axis):
 
   arm move    arm position now - arm position at the shot (mm)
-  camera      the hole in mm as the PLC gets it (calibration, image axes),
+  camera      the hole in mm in the picture (calibration, image axes),
               turned into a move along those robot axes
   difference  arm move - camera
 
@@ -25,7 +25,7 @@ With robot.tool_offset_mm set (touch.txt suggests it), each hole also gets
 the position to screw at: arm at the shot + camera along those axes +
 tool_offset_mm, with the tool angles of the shot. While the arm is jogged
 there by hand the window shows how far it still is; a record then also shows
-actual - predicted.
+actual - predicted. The PLC gets the same move, without the viewing axis.
 
 With --target the printed ring/dot centre is found instead of the screw holes,
 with the ink mark and B - A, as calibration_capture.py --target does.
@@ -142,7 +142,7 @@ def take_shot(
 
 
 def camera_mm(hole: Hole, calibration: Calibration) -> tuple[float, float] | None:
-    """The hole in mm as the PLC gets it; None before calibration."""
+    """The hole in mm along the image axes; None before calibration."""
     return calibration.pixel_to_mm(hole.x, hole.y) if calibration.calibrated else None
 
 
@@ -161,12 +161,12 @@ def screw_target(pose: Sequence[float | None], hole: Hole,
     camera along image_x/y_axis + robot.tool_offset_mm; the tool angles of the
     picture. None without tool_offset_mm, calibration or the arm X Y Z."""
     offset = config.robot.tool_offset_mm
-    camera = camera_mm(hole, config.calibration)
-    if offset is None or camera is None or any(value is None for value in pose[:3]):
+    if (offset is None or not config.calibration.calibrated
+            or any(value is None for value in pose[:3])):
         return None
     target = [pose[index] + offset[index] for index in range(3)]
-    for (index, sign), value in zip(config.robot.image_axes, camera):
-        target[index] += sign * value
+    for (index, _), move in zip(config.robot.image_axes, config.arm_move_mm(hole.x, hole.y)):
+        target[index] = pose[index] + move  # what the PLC gets
     return target + list(pose[3:6])
 
 
@@ -251,7 +251,7 @@ class Touch:
     sample: int
     hole_number: int  # 1 or 2, as in the shot
     hole: Hole
-    camera_mm: tuple[float, float] | None  # image axes, as the PLC gets it
+    camera_mm: tuple[float, float] | None  # image axes
     shot_pose: list[float | None]
     arm_pose: list[float | None]
     axes: Axes  # robot axis and sign of image x, image y
@@ -437,7 +437,7 @@ def touch_report(rows: Sequence[dict[str, str]], folder: str | Path) -> str:
             lines.append(f"{_label('孔在影像')}x = {hole[0]:.3f} px　y = {hole[1]:.3f} px")
         if None not in camera:
             lines.append(f"{_label('相機座標')}x = {camera[0]:.3f} mm　y = {camera[1]:.3f} mm"
-                         "（影像軸向，送 PLC 的值）")
+                         "（影像軸向）")
         lines += [
             "",
             header,
@@ -556,7 +556,7 @@ def touch_lines(touch: Touch, on_target: bool = False) -> list[str]:
         lines.append("相機座標   calibration 沒有設定 mm_per_pixel，無法比對")
     else:
         expected, difference = touch.expected_mm, touch.difference_mm
-        lines.append("相機座標   x = {:.3f}   y = {:.3f} mm（影像軸向，送 PLC 的值）".format(
+        lines.append("相機座標   x = {:.3f}   y = {:.3f} mm（影像軸向）".format(
             *touch.camera_mm))
         lines.append("換成手臂   Δ{} = {:+.3f}   Δ{} = {:+.3f} mm".format(
             first, expected[0], second, expected[1]))

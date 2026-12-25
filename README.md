@@ -18,10 +18,10 @@ python screw_hole_detector.py image/mid.bmp --output results_single
 
 - `results/overview.jpg`：全部偵測結果總覽。
 - `results/*_detected.png`：原解析度標註。紅色十字是中心，綠色橢圓是擬合的定位邊界（黑色工件：**顆粒銀環外緣**；白色工件：**金色圓環內緣**）。
-- `results/centers.csv`：每孔一列，含 `x, y`、橢圓尺寸、圓周有效比例及擬合殘差；已標定時另有 `x_mm, y_mm` 及實際送給 PLC 的整數 `x_plc, y_plc`。
+- `results/centers.csv`：每孔一列，含 `x, y`、橢圓尺寸、圓周有效比例及擬合殘差；`calibration` 和 `robot.tool_offset_mm` 都有填時，另有手臂要移動的差值 `x_mm, y_mm` 及實際送給 PLC 的整數 `x_plc, y_plc`（超出 INT 範圍時留空）。
 - `results/detections.json`：每張影像的成功／失敗狀態、處理時間、使用的設定及孔位。
 
-演算法以**原圖像素**計算，左上角為 `(0, 0)`，x 向右、y 向下；每張依 `plc.pose1_side`（預設 `left`，由左到右）編號 1、2，即送給 PLC 的 `Pose[0]`、`Pose[1]`。`configs/config.json` 填入每像素 mm 後才會輸出 mm 及 PLC 值。每張回傳找到的開孔，最多 `max_holes` 個；另一孔已鎖螺絲時只回傳一孔，屬正常結果。一個開孔都找不到時，該張回報 `failed`，CLI 結束碼為 1，不補造中心。
+演算法以**原圖像素**計算，左上角為 `(0, 0)`，x 向右、y 向下；每張依 `plc.pose1_side`（預設 `left`，由左到右）編號 1、2，即送給 PLC 的 `Pose[0]`、`Pose[1]`。`configs/config.json` 填入每像素 mm 和 `robot.tool_offset_mm` 後才會輸出 mm 及 PLC 值。每張回傳找到的開孔，最多 `max_holes` 個；另一孔已鎖螺絲時只回傳一孔，屬正常結果。一個開孔都找不到時，該張回報 `failed`，CLI 結束碼為 1，不補造中心。
 
 ```powershell
 python screw_hole_detector.py image --config configs/config.json   # 預設即此檔，可指定其他設定檔比較
@@ -37,8 +37,8 @@ config = load_config()  # configs/config.json
 image = read_image("image/mid.bmp")
 try:
     holes = detect_holes(image, config.detector)  # 也可直接傳入相機的 BGR uint8 ndarray
-    poses_mm = [config.calibration.pixel_to_mm(h.x, h.y) for h in holes]
-    print(poses_mm)  # PoseProvider.locate() 回傳這個；回寫 PLC 時才換成 0.001 mm 整數
+    poses_mm = [config.arm_move_mm(h.x, h.y) for h in holes]  # 手臂要移動的差值
+    print(poses_mm)  # PoseProvider.locate() 回傳這個；回寫 PLC 時才換成 position_unit_mm 的整數
 except DetectionError as error:
     print(f"定位失敗：{error}")
 ```
@@ -52,9 +52,14 @@ except DetectionError as error:
 | 鍵 | 預設 | 說明 |
 |---|---|---|
 | `pose1_side` | `"left"` | 兩孔時哪一孔放 `Pose[0]`：`left` 影像左邊、`right` 右邊、`top` 上面、`bottom` 下面，另一孔放 `Pose[1]`。只找到一孔時一律放 `Pose[0]`。方向以**影像**為準（x 小＝左、y 小＝上），相機裝反時改這裡即可。 |
-| `position_unit_mm` | `0.001` | `Pose.X／Y` 的單位。送出值 = mm ÷ 0.001，四捨五入成整數：0.002 mm → `2`、12.3456 mm → `12346`、-0.0025 mm → `-3`。以十進位計算，避免浮點誤差（1.0005 mm 為 `1001`，不是 1000）。 |
+| `position_unit_mm` | `0.001` | `Pose.X／Y` 的單位，**目前設 `0.01`**。送出值 = mm ÷ 單位，四捨五入成整數；0.01 時：1.249 mm → `125`、73.831 mm → `7383`、-0.025 mm → `-3`。以十進位計算，避免浮點誤差（0.285 mm 為 `29`，不是 28）。 |
+| `wait_for_running` | `true` | `true`：PLC 的 `Equipment_status` 是 1（運行）才處理觸發。`false`：不看設備狀態，`CCDTrigger=1` 就拍照並回寫結果，**只供測試**，啟動時日誌會印 `TEST SETTING` 警告。2026-12-25 起測試中，**目前設 `false`，正式生產前要改回 `true`**。 |
 
-PLC 的 `Pose.X／Y` 是 INT（-32768～32767），以 0.001 mm 為單位時只能表示 **±32.767 mm**。超出時該次回報 `ErrorCode=9`，不送出截斷值。影像範圍內的座標通常不會超出（例如 0.0022 mm/px 時整張影像約 5.70 × 4.28 mm）；若要送手臂的絕對座標，通常會超過 32 mm，需把 PLC 端改為 DINT。
+PLC 的 `Pose.X／Y` 是 INT（-32768～32767），以 0.01 mm 為單位時可表示 **±327.67 mm**。超出時該次回報 `ErrorCode=9`，不送出截斷值。
+
+2026-12-24 由 0.001 改為 0.01 mm：`Pose.Y` 約 +70～+78 mm（`tool_offset_mm` 的 Z 約 +78 mm），0.001 mm 時只能到 ±32.767 mm，每次都會超出。
+
+**PLC／手臂端要把收到的整數當成 0.01 mm（除以 100 得到 mm）。只改一邊時，手臂移動量會差 10 倍。** 若之後需要 0.001 mm 的解析度，PLC 的 `Pose.X／Y` 要改成 DINT，`opcua_io.py` 的編碼也要跟著改。
 
 ### `calibration`：像素 → mm
 
@@ -68,7 +73,7 @@ Y_mm = (y_px - origin_y_px) × mm_per_pixel_y
 | `mm_per_pixel_x`／`mm_per_pixel_y` | `null` | 每像素對應幾 mm，兩個都要填。拍一把尺或已知尺寸的治具：實際長度 mm ÷ 影像中的像素長度。`null` 表示尚未標定，此時換算會報錯，不會把像素當 mm 送出。 |
 | `origin_x_px`／`origin_y_px` | `0` | 座標原點在影像中的像素位置，例如以影像中心為原點填 `1296`、`972`。 |
 
-座標軸方向沿用影像（x 向右、y 向下）。相機與手臂軸向不同（翻轉、旋轉）或有鏡頭畸變時，需要另做手眼標定，目前不處理；軸向與比例可用 `calibration_capture.py` 量出（見[手眼校正](#手眼校正拍照同時讀手臂座標)）。
+這是相機座標，軸向沿用影像（x 向右、y 向下），再依 `robot.image_x_axis`／`image_y_axis` 和 `tool_offset_mm` 換成手臂要移動的差值才送 PLC（見[送給 PLC 的 X、Y](#送給-plc-的-xy)）。相機歪幾度或鏡頭畸變目前不補償；軸向與比例可用 `calibration_capture.py` 量出（見[手眼校正](#手眼校正拍照同時讀手臂座標)）。
 
 ### `detector`：演算法參數
 
@@ -138,7 +143,7 @@ Y_mm = (y_px - origin_y_px) × mm_per_pixel_y
 | 電腦 → PLC | `CCD_Heartbeat` | INT | 心跳，每秒 0／1 切換 |
 | 電腦 ⇄ PLC | `VisionResult.Valid` | BOOL | 處理完畢：電腦寫 1，PLC 讀完清 0 |
 | 電腦 → PLC | `VisionResult.ErrorCode`／`PoseCount` | INT | 視覺結果 |
-| 電腦 → PLC | `VisionResult.Pose[0..1].X`／`.Y` | INT | 孔位，單位 **0.001 mm**（`plc.position_unit_mm`），四捨五入成整數：0.002 mm → 2 |
+| 電腦 → PLC | `VisionResult.Pose[0..1].X`／`.Y` | INT | 手臂從拍照位置到孔要移動的差值，X = 手臂 Y 方向、Y = 手臂 Z 方向（見[送給 PLC 的 X、Y](#送給-plc-的-xy)），單位 **0.01 mm**（`plc.position_unit_mm`），四捨五入成整數：73.831 mm → 7383 |
 
 兩個狀態點位共用代碼：**0 停止、1 運行、2 復歸、3 異常**。視覺端回報自身狀態：程式連線並初始化時寫 2，就緒後寫 1，正常結束寫 0，相機等硬體異常寫 3；之後一次成功的拍照會恢復為 1。
 
@@ -159,9 +164,9 @@ python opcua_io.py --write ccd_trigger 1      # 手動觸發一次拍照
 
 1. 程式啟動、第一次連上 PLC 時，將全部 `VisionResult` 點位清為 0（`Valid=False`）；斷線重連不會再清。`CCDTrigger` 不清，程式停機期間 PLC 已發出的觸發，就緒後照常處理。
    之後每 50 ms 讀取 `CCDTrigger`。
-2. `CCDTrigger=1` 且 PLC 為 1（運行）時觸發；PLC 不是運行時先不處理，`CCDTrigger` 保持 1，等 PLC 進入運行再拍。
+2. `CCDTrigger=1` 且 PLC 為 1（運行）時觸發；PLC 不是運行時先不處理，`CCDTrigger` 保持 1，等 PLC 進入運行再拍。`plc.wait_for_running` 設 `false` 時不看設備狀態，直接觸發（測試用）。
 3. 拍照，拍完立刻寫 `CCDTrigger=0`（拍照失敗也會清 0）。
-4. 計算螺絲孔中心，依 `calibration` 換算成 mm，再除以 `position_unit_mm` 四捨五入成整數（12.3456 mm → 12346），依 `plc.pose1_side`（預設左邊的孔先）放入 `Pose[0]`、`Pose[1]`：
+4. 計算螺絲孔中心，換算成手臂要移動的差值（mm，見下節），再除以 `position_unit_mm` 四捨五入成整數（0.01 mm 為單位時 12.3456 mm → 1235），依 `plc.pose1_side`（預設左邊的孔先）放入 `Pose[0]`、`Pose[1]`：
    - 一孔：`PoseCount=1`，座標寫入 `Pose[0]`，`Pose[1]` 清為 0。
    - 兩孔：`PoseCount=2`，依序寫入 `Pose[0]`、`Pose[1]`。
 5. 回寫順序：`Valid=False` → 座標 → `PoseCount` → `ErrorCode` → **最後寫 `Valid=True`**，PLC 以此判斷處理完畢，讀完將 `Valid` 清 0。
@@ -176,9 +181,24 @@ python opcua_io.py --write ccd_trigger 1      # 手動觸發一次拍照
 | 2 | 相機等硬體異常（同時 `CCD_Equipment_status=3`） | 0 |
 | 9 | 其他未預期錯誤（設定錯誤、座標超出 INT 範圍等） | 0 |
 
+### 送給 PLC 的 X、Y
+
+送的是手臂從**拍照位置**到要鎖的位置要移動多少，不是絕對座標：
+
+```
+Pose.X = 手臂 Y 移動量 = −相機 x + tool_offset_mm 的 Y      （image_x_axis = "-Y"）
+Pose.Y = 手臂 Z 移動量 = −相機 y + tool_offset_mm 的 Z      （image_y_axis = "-Z"）
+```
+
+- 正負號是手臂座標系（`robot.coordinate`，目前是 Base）的方向：`Pose.X` 為正，手臂往 +Y 走；`Pose.Y` 為正，往 +Z 走。`Pose.X／Y` 對應到手臂 Y／Z 由手臂端處理。
+- 例：2026-12-24 的校正照片，孔在 (752.0, 964.0) px，相機座標 (3.309, 4.242) mm，`tool_offset_mm` = `[50.231, 4.558, 78.073]` → X = −3.309 + 4.558 = **+1.249 mm**，Y = −4.242 + 78.073 = **+73.831 mm**，PLC 收到 `(125, 7383)`。
+- 手臂 X（拍攝方向，`tool_offset_mm` 的第一個值）**不會送出**，下壓深度由手臂程式決定。
+- 手臂要以拍照當下的位置當起點加上差值，座標系要和 `robot` 設定相同。視覺程式觸發時不讀手臂座標。
+- **拍照時的工具角度要和校正時相同。** `tool_offset_mm` 會跟著工具轉：2026-12-24 早上和下午的工具繞手臂 X 差約 4 度，量到的 Y 差值就從 0.4 變成 4.6 mm。拍照姿態改過就要重新校正。
+
 ### 正式流程（`vision_runner.py`）
 
-Basler 相機拍照 → `screw_hole_detector` 找孔 → 換算 mm → 回寫 PLC，觸發與回寫流程同上。正式相機為 a2A3536-9gcPRO，測試用 acA2500-14gc，兩台的設定名稱差異由程式處理。
+Basler 相機拍照 → `screw_hole_detector` 找孔 → 換算成手臂要移動的差值 → 回寫 PLC，觸發與回寫流程同上。正式相機為 a2A3536-9gcPRO，測試用 acA2500-14gc，兩台的設定名稱差異由程式處理。
 
 需要 `pypylon`（`python -m pip install pypylon`，已內含 pylon 執行檔，不必另裝 pylon）。用 pylon Viewer 調整相機時，要先關掉 Viewer 本程式才開得到相機。
 
@@ -189,8 +209,9 @@ python vision_runner.py --snap --target       # 改找印刷靶紙的圓心與�
 python vision_runner.py                       # 正式執行，Ctrl+C 結束
 ```
 
-- 啟動時讀一次 `configs/config.json`，改設定後要重新啟動。設定錯誤或 `calibration` 未填時直接結束（由 `start_vision.bat` 每 10 秒重試，日誌會寫原因）。
+- 啟動時讀一次 `configs/config.json`，改設定後要重新啟動。設定錯誤，或 `calibration`、`robot.tool_offset_mm` 未填時直接結束（由 `start_vision.bat` 每 10 秒重試，日誌會寫原因）。
 - 找不到相機、相機被占用：`CCD_Equipment_status=3`，每秒重試，找到後轉為 1。
+- 影像沒收完整（網路掉封包，日誌 `0xE1000014`）：立刻重拍，最多共拍 3 次，日誌記 `picture 1 of 3 incomplete` 警告；3 次都失敗才回 `ErrorCode=2`。重拍時 `CCDTrigger` 還沒清 0。警告常出現時，檢查相機網路線、接頭和交換器。
 - 拍照中相機斷線：該次回 `ErrorCode=2`、狀態 3，下一次觸發自動重新連線；成功拍到後狀態恢復為 1。
 - 找不到孔：`ErrorCode=1`，原圖依 `images.save` 存檔供事後分析。
 - **換相機（解析度或倍率不同）時，要重新標定 `calibration`，並確認 `detector.min_radius_fraction`／`max_radius_fraction` 仍涵蓋孔徑**（比例以影像短邊為基準）。先用 `--snap` 確認找得到孔。
@@ -203,13 +224,13 @@ python vision_runner.py                       # 正式執行，Ctrl+C 結束
 {
   "opcua_config": "opcua_nodes.json",
   "pose_count": 2,
-  "poses": [{"x": 10000, "y": 5000}, {"x": 20000, "y": 5000}],
+  "poses": [{"x": 1000, "y": 500}, {"x": 2000, "y": 500}],
   "error_code": 1,
   "process_delay_ms": 200
 }
 ```
 
-- `poses`：直接填 PLC 收到的整數，**1 = 0.001 mm**（`position_unit_mm`），範圍 -32768～32767，不接受小數。上例 PLC 收到 `(10000, 5000)`、`(20000, 5000)`，即 (10 mm, 5 mm)、(20 mm, 5 mm)。
+- `poses`：直接填 PLC 收到的整數，**1 = 0.01 mm**（`position_unit_mm`），範圍 -32768～32767，不接受小數。上例 PLC 收到 `(1000, 500)`、`(2000, 500)`，即 (10 mm, 5 mm)、(20 mm, 5 mm)。
 - `pose_count`：1 或 2 取前幾個點位回傳；0 模擬找不到孔，回寫 `PoseCount=0` 及 `error_code`（`Valid` 仍寫 1）。
 - `process_delay_ms`：模擬處理時間。
 - 每次觸發都會重新讀檔，執行中直接改檔即可切換情境，不用重啟。
@@ -220,7 +241,7 @@ python flow_test_runner.py                    # Ctrl+C 結束，結束時寫 CCD
 
 ### 開機自動執行
 
-- `start_vision.bat`：執行 `ENTRY` 指定的程式，程式結束或當掉時，10 秒後自動重啟。換成正式流程時，只要把這個檔案裡的 `ENTRY=flow_test_runner.py` 改為 `ENTRY=vision_runner.py`。
+- `start_vision.bat`：執行 `ENTRY` 指定的程式，程式結束或當掉時，10 秒後自動重啟。2026-12-25 起是正式流程 `ENTRY=vision_runner.py`；要跑流程測試時改為 `ENTRY=flow_test_runner.py`。改完要關掉主控台視窗再重新執行 `start_vision.bat`（或重新登入）才生效。
 - `scripts/install_autostart.bat`：在「啟動」資料夾建立捷徑（登入後自動執行 `start_vision.bat`），並關閉 AC 電源下的睡眠與休眠。不需系統管理員權限。
 - `scripts/uninstall_autostart.bat`：移除啟動捷徑。
 - 日誌寫在 `logs/vision.log`，每天午夜換檔，保留 30 天。
@@ -240,8 +261,8 @@ python flow_test_runner.py                    # Ctrl+C 結束，結束時寫 CCD
 | `mechunit` | `"ROB_1"` | 機械單元。 |
 | `tool`／`wobj`／`coordinate` | `"tool0"`／`"wobj0"`／`"Base"` | 讀哪個工具在哪個座標系的位置。**要和手臂程式套用視覺偏移時用的座標系相同**，量出來的軸向才是那個座標系的軸向。拍照姿態角度固定時，工具用 `tool0` 即可（法蘭和工具尖端的平移量相同）。`coordinate` 可為 `Base`、`World`、`Tool`、`Wobj`。 |
 | `verify_tls` | `false` | OmniCore 用自簽憑證，預設不驗證；已安裝信任憑證時可改 `true`。 |
-| `image_x_axis`／`image_y_axis` | `"+X"`／`"+Y"` | 影像往右（x 變大）、往下（y 變大）各是手臂哪個方向，填 `+X`、`-X`、`+Y`、`-Y`、`+Z`、`-Z` 其中之一。手臂往這個方向走，畫面也往這個方向看過去，所以孔在影像裡會往反方向移；剩下的那一軸是相機的拍攝方向。`calibration_gui.py` 用它把相機座標換成手臂移動量再比對。目前的相機沿手臂 X 往下拍，填 `"-Y"`／`"-Z"`：Y 變大時孔往影像右邊移，Z 變大時孔往影像下面移。 |
-| `tool_offset_mm` | `null` | 手臂 X、Y、Z（mm）：拍照位置時，從相機座標原點到要鎖螺絲的位置差多少。要鎖的座標 = 拍照時手臂座標 + 相機換算 + 這個值，工具角度沿用拍照時。數值照 `touch.txt` 最後的「建議 robot.tool_offset_mm」填。`null` 不計算要鎖的座標。 |
+| `image_x_axis`／`image_y_axis` | `"+X"`／`"+Y"` | 影像往右（x 變大）、往下（y 變大）各是手臂哪個方向，填 `+X`、`-X`、`+Y`、`-Y`、`+Z`、`-Z` 其中之一。手臂往這個方向走，畫面也往這個方向看過去，所以孔在影像裡會往反方向移；剩下的那一軸是相機的拍攝方向。正式流程和 `calibration_gui.py` 都用它把相機座標換成手臂移動量。目前的相機沿手臂 X 往下拍，填 `"-Y"`／`"-Z"`：Y 變大時孔往影像右邊移，Z 變大時孔往影像下面移。 |
+| `tool_offset_mm` | `null` | 手臂 X、Y、Z（mm）：拍照位置時，從相機座標原點到要鎖螺絲的位置差多少。要鎖的座標 = 拍照時手臂座標 + 相機換算 + 這個值，工具角度沿用拍照時。數值照 `touch.txt` 最後的「建議 robot.tool_offset_mm」填。正式流程把後兩軸的差值加進送 PLC 的 X、Y。拍照時的工具角度改變就要重新量。`null` 不計算要鎖的座標，`vision_runner.py` 也不會啟動。 |
 
 只用 Python 內建模組，不需另外安裝套件。先確認連得到：
 
@@ -271,7 +292,7 @@ python calibration_gui.py --target   # 改追靶紙的圓心和墨水印子 B �
 
 或直接點兩下 `start_calibration.bat`（螺絲孔）。結束時關校正視窗，不要關黑色的主控台視窗。
 
-左邊是即時畫面（黃十字是畫面中心），按 Enter 或「拍照」後，右邊顯示標註圖、每個孔的像素座標和相機座標（mm，就是送 PLC 的值）。`robot.rws_url` 有填時顯示手臂目前座標，並跟著每筆存檔；沒填時可以手動輸入。右上角是相機目前的曝光、增益、白平衡，數值變了就是相機設定跑掉了。找不到孔的照片不存。
+左邊是即時畫面（黃十字是畫面中心），按 Enter 或「拍照」後，右邊顯示標註圖、每個孔的像素座標和相機座標（mm）。`robot.rws_url` 有填時顯示手臂目前座標，並跟著每筆存檔；沒填時可以手動輸入。右上角是相機目前的曝光、增益、白平衡，數值變了就是相機設定跑掉了。找不到孔的照片不存。
 
 #### 比對手臂和相機
 
@@ -280,7 +301,7 @@ python calibration_gui.py --target   # 改追靶紙的圓心和墨水印子 B �
 | 項目 | 意思 |
 |---|---|
 | 手臂移動 | 現在 − 拍照時的手臂座標，沿 `image_x_axis`／`image_y_axis` 那兩軸（目前是 Y、Z）。拍攝方向那一軸（目前是 X）列在括號裡，不比對。 |
-| 相機換算 | 孔的相機座標（影像軸向，送 PLC 的值）依 `image_x_axis`／`image_y_axis` 換成手臂方向。 |
+| 相機換算 | 孔的相機座標（影像軸向）依 `image_x_axis`／`image_y_axis` 換成手臂方向。 |
 | 差（手臂 − 相機） | 軸向和 `mm_per_pixel` 都對時，每一筆都一樣，就是相機座標原點到起子的偏移量。 |
 
 表格下方顯示各筆差的平均和最大 − 最小。最大 − 最小很小，表示軸向和比例都對；很大，而且跟孔在畫面的位置有關時，表示軸向填反了、`mm_per_pixel` 不對，或相機轉了一個角度。工具角度（EZ／EY／EX）和拍照時不同會警告，因為轉動也會讓起子移位。
@@ -346,7 +367,7 @@ Z 或工具角度在樣本間有變化時會印 `WARNING`。
 
 `--fit` 目前假設影像平面是手臂 X／Y（相機沿 Z 拍）。相機沿手臂 X 拍時（`image_x_axis`／`image_y_axis` 是 Y、Z），擬合結果不適用，先用上面的視窗比對。
 
-目前回寫 PLC 的座標只套用比例（`calibration.mm_per_pixel_x/y`），沿用影像軸向，**不會依這裡量到的角度旋轉或鏡像**。角度要補償時，需在 PLC 端處理，或另外在程式加入旋轉。
+回寫 PLC 的差值套用比例、`image_x_axis`／`image_y_axis` 的方向和 `tool_offset_mm`，**不會依這裡量到的角度（例如偏 0.38 度）旋轉**。角度要補償時，需另外在程式加入旋轉。
 
 ### 印刷靶紙與墨水打點（`--target`）
 
@@ -359,7 +380,7 @@ Z 或工具角度在樣本間有變化時會印 `WARNING`。
 python vision_runner.py --snap --target          # 拍一張：A、B、B − A，標註圖存到 results_snap/
 python target_detector.py <圖檔或資料夾>         # 分析存好的圖：標註圖與 target_results.csv 存到 results_target/
 python calibration_capture.py --target           # 校正樣本追靶的圓心；有墨水時也記 B
-python vision_runner.py --target                 # PLC 正式流程，但 Pose1 回傳靶的圓心（只用於校正驗證）
+python vision_runner.py --target                 # PLC 正式流程，但 Pose1 回傳到靶圓心的差值（只用於校正驗證）
 ```
 
 輸出（用靶紙 PDF 做的模擬圖，不是實拍）：

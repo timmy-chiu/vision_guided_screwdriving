@@ -39,6 +39,7 @@ class ConfigFileTests(unittest.TestCase):
         self.assertEqual((config.images.save, config.images.keep_days), ("all", 3))
         defaults = load_config(self.write({}))
         self.assertEqual(defaults.plc.pose1_side, "left")
+        self.assertIs(defaults.plc.wait_for_running, True)
         self.assertEqual(defaults.images.save, "failed")
         self.assertIsNone(defaults.robot.rws_url)
 
@@ -83,6 +84,8 @@ class ConfigFileTests(unittest.TestCase):
             {"calibration": []},
             {"plc": {"pose1_side": "Left"}},
             {"plc": {"pose1_side": "center"}},
+            {"plc": {"wait_for_running": 0}},
+            {"plc": {"wait_for_running": "false"}},
             {"camera": {"exposure_us": 0}},
             {"camera": {"exposure_us": "8000"}},
             {"camera": {"gain_db": -1}},

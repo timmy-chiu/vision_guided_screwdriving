@@ -2,16 +2,24 @@ import tempfile
 import unittest
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
 from basler_camera import CameraError
 from opcua_io import EquipmentStatus
-from screw_hole_detector import DetectionError, Hole, order_holes
+from screw_hole_detector import DetectionError, Hole, order_holes, robot_values
 from tests.test_vision_cycle import FakePlc
-from vision_config import Calibration, ImageLogConfig, PlcConfig, TargetConfig, VisionConfig
+from vision_config import (
+    Calibration,
+    ImageLogConfig,
+    PlcConfig,
+    RobotConfig,
+    TargetConfig,
+    VisionConfig,
+)
 from vision_cycle import ErrorCode, HardwareFailure, VisionCycle, VisionFailure
-from vision_runner import CameraPoseProvider, ImageSaver, target_detection
+from vision_runner import CameraPoseProvider, ImageSaver, main, target_detection
 from tests.synthetic_target import target_picture
 
 
@@ -68,12 +76,26 @@ class RecordingSaver:
         self.saved.append(ok)
 
 
-def config(side="left", calibrated=True, unit_mm=0.001):
+def config(side="left", calibrated=True, unit_mm=0.001, offset=(0.0, 0.0, 0.0)):
+    """Picture right = robot +X, down = +Y, and no tool offset: the arm move is
+    the hole position in mm."""
     calibration = (
         Calibration(mm_per_pixel_x=0.01, mm_per_pixel_y=0.02) if calibrated else Calibration()
     )
     return VisionConfig(plc=PlcConfig(position_unit_mm=unit_mm, pose1_side=side),
-                        calibration=calibration)
+                        calibration=calibration,
+                        robot=RobotConfig(tool_offset_mm=offset))
+
+
+# The machine on 2026-12-24: picture right = robot -Y, down = -Z.
+MACHINE_HOLE = hole(752.015, 963.977)
+
+
+def machine(unit_mm):
+    return VisionConfig(
+        plc=PlcConfig(position_unit_mm=unit_mm), calibration=Calibration(0.0044, 0.0044),
+        robot=RobotConfig(image_x_axis="-Y", image_y_axis="-Z",
+                          tool_offset_mm=[50.231, 4.558, 78.073]))
 
 
 def provider(holes=(LOWER_RIGHT, UPPER_LEFT), **config_args):
@@ -116,6 +138,37 @@ class CameraPoseProviderTests(unittest.TestCase):
         with self.assertRaises(VisionFailure) as caught:
             p.locate(None)
         self.assertEqual(caught.exception.error_code, ErrorCode.INTERNAL)
+
+    def test_no_tool_offset_is_internal(self):
+        p, saver = provider(offset=None)
+        with self.assertRaises(VisionFailure) as caught:
+            p.locate(None)
+        self.assertEqual(caught.exception.error_code, ErrorCode.INTERNAL)
+        self.assertEqual(saver.saved, [False])
+
+    def test_machine_move_matches_the_jogged_arm(self):
+        # touch.txt of 20261224_172916: the arm moved Y +1.249, Z +73.831 to this hole.
+        p = CameraPoseProvider(machine(0.01), FakeCamera(), None, lambda *_: [MACHINE_HOLE])
+        [(x_mm, y_mm)] = p.locate(None)
+        self.assertAlmostEqual(x_mm, 1.249, delta=0.001)
+        self.assertAlmostEqual(y_mm, 73.831, delta=0.001)
+        plc = FakePlc(trigger=1)
+        cycle = VisionCycle(plc, p, unit_mm=0.01)
+        cycle._ensure_ready()
+        cycle.poll_once()
+        self.assertEqual(plc.values["vision_result_pose"], [(125, 7383), (0, 0)])
+        self.assertEqual(plc.values["vision_result_error_code"], 0)
+
+    def test_machine_move_does_not_fit_thousandths(self):
+        # 73.831 mm > 32.767 mm: ErrorCode 9 and no pose, never a wrapped value.
+        p = CameraPoseProvider(machine(0.001), FakeCamera(), None, lambda *_: [MACHINE_HOLE])
+        plc = FakePlc(trigger=1)
+        cycle = VisionCycle(plc, p, unit_mm=0.001)
+        cycle._ensure_ready()
+        cycle.poll_once()
+        self.assertEqual(plc.values["vision_result_error_code"], ErrorCode.INTERNAL)
+        self.assertEqual(plc.values["vision_result_pose_count"], 0)
+        self.assertEqual(plc.values["vision_result_pose"], [(0, 0), (0, 0)])
 
     def test_target_mode_sends_the_ring_centre(self):
         saver = RecordingSaver()
@@ -172,6 +225,37 @@ class CameraPoseProviderTests(unittest.TestCase):
         plc.values["ccd_trigger"] = 1
         self.assertEqual(cycle.poll_once().error_code, ErrorCode.OK)
         self.assertEqual(plc.values["ccd_equipment_status"], EquipmentStatus.RUNNING)
+
+
+class RobotValuesTests(unittest.TestCase):
+    """What --snap and screw_hole_detector.py print: the same as the PLC gets."""
+
+    def test_values(self):
+        values = robot_values(MACHINE_HOLE, machine(0.01))
+        self.assertEqual((values["x_plc"], values["y_plc"]), (125, 7383))
+        self.assertAlmostEqual(values["y_mm"], 73.8315)
+
+    def test_out_of_range_has_no_plc_values(self):
+        self.assertEqual(set(robot_values(MACHINE_HOLE, machine(0.001))), {"x_mm", "y_mm"})
+
+    def test_empty_until_set(self):
+        self.assertEqual(robot_values(MACHINE_HOLE, config(offset=None)), {})
+        self.assertEqual(robot_values(MACHINE_HOLE, config(calibrated=False)), {})
+
+
+class StartTests(unittest.TestCase):
+    def test_does_not_start_without_tool_offset(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            path.write_text('{"calibration": {"mm_per_pixel_x": 0.0044, "mm_per_pixel_y": 0.0044}}',
+                            encoding="utf-8")
+            with (mock.patch("vision_runner.setup_logging"),
+                  mock.patch("vision_runner.disable_console_quick_edit"),
+                  mock.patch("vision_runner.VisionCycle") as cycle,
+                  self.assertLogs("vision_runner", "ERROR") as logs):
+                self.assertEqual(main(["--config", str(path)]), 2)
+        cycle.assert_not_called()
+        self.assertIn("robot.tool_offset_mm is not set", logs.output[0])
 
 
 class ImageSaverTests(unittest.TestCase):

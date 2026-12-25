@@ -44,11 +44,13 @@ IMAGE_SAVE_MODES = ("none", "failed", "all")
 
 @dataclass(frozen=True)
 class PlcConfig:
-    # VisionResult.Pose X/Y are INT counts of this many mm: at 0.001, 0.002 mm is sent as 2.
+    # VisionResult.Pose X/Y are INT counts of this many mm: at 0.01, 0.02 mm is sent as 2.
     position_unit_mm: float = DEFAULT_POSITION_UNIT_MM
     # Two holes: the one on this side of the image is Pose[0], the other Pose[1].
     # One hole: always Pose[0].
     pose1_side: str = "left"
+    # False: act on CCDTrigger whatever the PLC's Equipment_status is. Tests only.
+    wait_for_running: bool = True
 
     def __post_init__(self) -> None:
         _require([
@@ -56,6 +58,8 @@ class PlcConfig:
              "plc.position_unit_mm must be > 0"),
             (self.pose1_side in POSE1_SIDES,
              f"plc.pose1_side must be one of {list(POSE1_SIDES)}"),
+            (isinstance(self.wait_for_running, bool),
+             "plc.wait_for_running must be true or false"),
         ])
 
 
@@ -261,7 +265,9 @@ def robot_axis(name: str) -> tuple[int, float]:
 @dataclass(frozen=True)
 class RobotConfig:
     """ABB controller read over Robot Web Services when calibration pictures
-    are taken (robot_pose.py). Not used by the PLC loop."""
+    are taken (robot_pose.py), and how the picture lies to the arm. The PLC
+    loop never connects to the controller; it uses image_x/y_axis and
+    tool_offset_mm only."""
 
     # null: no robot connection, positions are typed in.
     # http://<ip> for IRC5 (RobotWare 6), https://<ip> for OmniCore (RobotWare 7).
@@ -282,7 +288,9 @@ class RobotConfig:
     # Robot X, Y, Z (mm) from the camera origin (calibration.origin_x/y_px)
     # at the picture pose to where the screw goes, as touch.txt suggests it:
     # screw = arm at the picture + camera along image_x/y_axis + this.
-    # null: no screw position is worked out.
+    # The PLC gets the last two along image_x/y_axis (VisionConfig.arm_move_mm).
+    # Holds for the tool angles it was measured at: it turns with the tool.
+    # null: no screw position is worked out and vision_runner.py does not start.
     tool_offset_mm: list[float] | None = None
 
     @property
@@ -331,6 +339,21 @@ class VisionConfig:
     images: ImageLogConfig = field(default_factory=ImageLogConfig)
     robot: RobotConfig = field(default_factory=RobotConfig)
     target: TargetConfig = field(default_factory=TargetConfig)
+
+    def arm_move_mm(self, x_px: float, y_px: float) -> tuple[float, float]:
+        """How far the arm has to move from the picture pose to screw at this
+        pixel: along the robot axis of image x, then of image y (mm, + is the
+        robot's + direction). This is Pose X, Y of the PLC result; the move
+        along the viewing axis (tool_offset_mm) is not part of it."""
+        camera = self.calibration.pixel_to_mm(x_px, y_px)
+        offset = self.robot.tool_offset_mm
+        if offset is None:
+            raise ValueError("robot.tool_offset_mm is not set in configs/config.json")
+        x_mm, y_mm = (
+            sign * value + offset[index]
+            for (index, sign), value in zip(self.robot.image_axes, camera)
+        )
+        return x_mm, y_mm
 
 
 _SECTIONS = {

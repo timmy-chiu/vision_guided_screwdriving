@@ -25,9 +25,16 @@ EXPOSURE_FEATURES = ("ExposureTime", "ExposureTimeAbs")
 GAIN_FEATURES = ("Gain", "GainAbs")
 BALANCE_FEATURES = ("BalanceRatio", "BalanceRatioAbs")
 
+# Pictures taken per grab() while they arrive incomplete (lost GigE packets).
+GRAB_ATTEMPTS = 3
+
 
 class CameraError(RuntimeError):
     """No camera, camera busy or unplugged, a setting rejected, or a grab failed."""
+
+
+class IncompletePicture(CameraError):
+    """The camera answered but part of the picture was lost on the network."""
 
 
 @dataclass(frozen=True)
@@ -244,9 +251,26 @@ class BaslerCamera:
 
     # ---- grab --------------------------------------------------------------
     def grab(self) -> np.ndarray:
-        """Trigger one exposure and return it as a BGR uint8 array. Raises CameraError."""
+        """Trigger one exposure and return it as a BGR uint8 array. Raises CameraError.
+
+        A picture that arrives incomplete is taken again at once, up to
+        GRAB_ATTEMPTS in all; other faults are raised straight away.
+        """
         if not self.is_open:
             raise CameraError("camera is not open")
+        for attempt in range(1, GRAB_ATTEMPTS + 1):
+            try:
+                return self._grab_once()
+            except IncompletePicture as exc:
+                if attempt == GRAB_ATTEMPTS:
+                    raise IncompletePicture(f"{exc} ({attempt} pictures in a row)") from exc
+                LOGGER.warning(
+                    "picture %s of %s incomplete, taking it again (check camera cable and "
+                    "switch if this keeps happening): %s", attempt, GRAB_ATTEMPTS, exc,
+                )
+        raise AssertionError("unreachable")
+
+    def _grab_once(self) -> np.ndarray:
         pylon = self._pylon
         timeout = self.config.grab_timeout_ms
         camera = self._camera
@@ -264,7 +288,7 @@ class BaslerCamera:
             raise CameraError(f"no picture within grab_timeout_ms={timeout}")
         try:
             if not result.GrabSucceeded():
-                raise CameraError(
+                raise IncompletePicture(
                     f"grab failed: 0x{result.GetErrorCode():X} {result.GetErrorDescription()}"
                 )
             image = np.array(self._converter.Convert(result).GetArray(), dtype=np.uint8)

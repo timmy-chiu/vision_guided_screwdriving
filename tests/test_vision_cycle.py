@@ -125,6 +125,16 @@ class VisionCycleTests(unittest.TestCase):
                 plc.values["equipment_status"] = int(EquipmentStatus.RUNNING)
                 self.assertTrue(cycle.poll_once().ok)
 
+    def test_status_ignored_when_not_waiting_for_running(self):
+        for status in EquipmentStatus:
+            with self.subTest(status=status.name):
+                plc = FakePlc(status=status, trigger=1)
+                cycle = VisionCycle(plc, StubProvider([(1.0, 1.0)]), wait_for_running=False)
+                self.assertTrue(cycle.poll_once().ok)
+                self.assertEqual(plc.values["ccd_trigger"], 0)
+                self.assertTrue(plc.values["vision_result_valid"])
+                self.assertIsNone(cycle.poll_once())  # still one shot per trigger
+
     def test_not_found_still_reports_done(self):
         plc = FakePlc(trigger=1)
         VisionCycle(plc, StubProvider(VisionFailure("no holes"))).poll_once()

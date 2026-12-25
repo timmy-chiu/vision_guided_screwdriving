@@ -364,7 +364,7 @@ def commit_result(
 
     Valid means processing finished, not that holes were found: error_code 0
     needs 1..MAX_POSES poses, any other code carries none. poses_mm are (X, Y)
-    in millimetres; each is written as an INT count of unit_mm (0.001 mm in
+    in millimetres; each is written as an INT count of unit_mm (0.01 mm in
     configs/config.json). Unused pose slots are cleared to 0.
     The PLC clears Valid after reading.
     """

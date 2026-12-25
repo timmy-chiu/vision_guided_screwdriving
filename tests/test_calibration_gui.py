@@ -199,7 +199,7 @@ class TouchTests(unittest.TestCase):
         self.assertIn("拍照時手臂   X = 290.000 mm   Y = 143.000 mm   Z = 783.000 mm", text)
         self.assertIn("移到孔上       X = 310.000 mm   Y = 113.000 mm   Z = 793.000 mm", text)
         self.assertIn("手臂移動   ΔY = -30.000   ΔZ = +10.000 mm   （ΔX = +20.000 mm）", text)
-        self.assertIn("相機座標   x = 2.640   y = 1.320 mm（影像軸向，送 PLC 的值）", text)
+        self.assertIn("相機座標   x = 2.640   y = 1.320 mm（影像軸向）", text)
         self.assertIn("換成手臂   ΔY = -2.640   ΔZ = -1.320 mm", text)
         self.assertIn("差（手臂 − 相機）   ΔY = -27.360   ΔZ = +11.320 mm", text)
         self.assertNotIn("⚠", text)
@@ -276,7 +276,7 @@ class TouchTests(unittest.TestCase):
             "差值　　　               -29.120    +11.364",
             "工具轉動　0.000 度",
         ])
-        self.assertIn("相機座標　x = 0.880 mm　y = 1.364 mm（影像軸向，送 PLC 的值）", lines)
+        self.assertIn("相機座標　x = 0.880 mm　y = 1.364 mm（影像軸向）", lines)
         self.assertIn("全部 2 筆", lines)
         self.assertIn("差值平均　               -29.140    +11.414", lines)
         self.assertIn("最大減最小                 0.040      0.100", lines)

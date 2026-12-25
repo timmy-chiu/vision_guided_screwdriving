@@ -1,12 +1,17 @@
 """Production flow: PLC trigger -> Basler camera -> screw-hole detector -> VisionResult.
 
+Pose X, Y is how far the arm has to move from the picture pose to screw the
+hole, along the robot axes of image x and image y (VisionConfig.arm_move_mm).
+
 Settings come from configs/config.json (read once at start; restart after editing):
   plc.pose1_side   which hole goes to Pose[0]: left | right | top | bottom of the image
+  plc.wait_for_running  false: ignore the PLC Equipment_status (tests only)
   calibration      pixel -> mm, must be set
   detector         algorithm parameters
   camera           Basler camera selection, exposure, gain, grab timeout
   images           which raw pictures are kept (none | failed | all) and for how long
-  robot            ABB controller; --snap prints its position when rws_url is set
+  robot            image_x/y_axis and tool_offset_mm: camera -> arm move, must be set;
+                   --snap prints the arm position when rws_url is set
   target           printed calibration target and blue ink mark (--target)
 
   python vision_runner.py                 run the PLC loop (Ctrl+C to stop)
@@ -172,11 +177,11 @@ class CameraPoseProvider:
             raise HardwareFailure(f"camera: {exc}") from exc
 
     def locate(self, frame: np.ndarray) -> list[tuple[float, float]]:
-        """Hole centers in mm, in Pose order (plc.pose1_side)."""
+        """Arm move to each hole in mm, in Pose order (plc.pose1_side)."""
         config = self.config
         try:
             holes = order_holes(self.detect(frame, config.detector), config.plc.pose1_side)
-            poses = [config.calibration.pixel_to_mm(hole.x, hole.y) for hole in holes]
+            poses = [config.arm_move_mm(hole.x, hole.y) for hole in holes]
             for x_mm, y_mm in poses:  # same check VisionCycle makes, to save the picture
                 to_plc_int(x_mm, config.plc.position_unit_mm)
                 to_plc_int(y_mm, config.plc.position_unit_mm)
@@ -219,11 +224,26 @@ def _load(path: str) -> VisionConfig | None:
     return config
 
 
+def _values_text(hole: Hole, config: VisionConfig) -> str:
+    """What the PLC would get for this hole, in words."""
+    values = robot_values(hole, config)
+    if not values:
+        return "robot.tool_offset_mm is not set: no arm move"
+    text = f"arm move mm=({values['x_mm']}, {values['y_mm']})"
+    if "x_plc" in values:
+        return f"{text} plc=({values['x_plc']}, {values['y_plc']})"
+    return (f"{text} OUTSIDE the PLC INT range at plc.position_unit_mm ="
+            f" {config.plc.position_unit_mm}: the PLC would get ErrorCode={int(ErrorCode.INTERNAL)}")
+
+
 def run(args: argparse.Namespace) -> int:
     setup_logging(args.log_dir)
     disable_console_quick_edit()
     config = _load(args.config)
     if config is None:
+        return 2
+    if config.robot.tool_offset_mm is None:
+        LOGGER.error("robot.tool_offset_mm is not set in %s", args.config)
         return 2
     camera = BaslerCamera(config.camera)
     saver = ImageSaver(config.images)
@@ -231,6 +251,11 @@ def run(args: argparse.Namespace) -> int:
         "start: pose1_side=%s, camera serial=%s, save pictures=%s in %s (Ctrl+C to stop)",
         config.plc.pose1_side, config.camera.serial_number or "(first found)",
         config.images.save, saver.directory,
+    )
+    LOGGER.info(
+        "Pose X, Y = arm move along robot %s, %s (mm, 1 = %s mm); tool_offset_mm=%s",
+        config.robot.image_x_axis[-1], config.robot.image_y_axis[-1],
+        config.plc.position_unit_mm, config.robot.tool_offset_mm,
     )
     detect = detect_holes
     if args.target:
@@ -241,6 +266,7 @@ def run(args: argparse.Namespace) -> int:
         OpcUaClient(args.opcua_config),
         CameraPoseProvider(config, camera, saver, detect=detect),
         unit_mm=unit_mm,
+        wait_for_running=config.plc.wait_for_running,
     )
     try:
         cycle.run()
@@ -284,11 +310,7 @@ def snap(args: argparse.Namespace) -> int:
         return 1
     write_image(output / f"{stem}_detected.png", annotate(image, holes))
     for i, hole in enumerate(holes, 1):
-        values = robot_values(hole, config)
-        print(
-            f"Pose{i}: px=({hole.x:.2f}, {hole.y:.2f}) mm=({values['x_mm']}, {values['y_mm']})"
-            f" plc=({values['x_plc']}, {values['y_plc']}) {hole.method}"
-        )
+        print(f"Pose{i}: px=({hole.x:.2f}, {hole.y:.2f}) {_values_text(hole, config)} {hole.method}")
     return 0
 
 
@@ -301,9 +323,7 @@ def _snap_target(config: VisionConfig, image: np.ndarray, annotated: Path) -> in
     write_image(annotated, annotate_target(image, result, config.calibration))
     for line in describe(result, config.calibration):
         print(line)
-    values = robot_values(result.ring.as_hole(), config)
-    print(f"Pose1 (target centre A): mm=({values['x_mm']}, {values['y_mm']})"
-          f" plc=({values['x_plc']}, {values['y_plc']})")
+    print(f"Pose1 (target centre A): {_values_text(result.ring.as_hole(), config)}")
     return 0
 
 

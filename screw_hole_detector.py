@@ -437,17 +437,20 @@ def order_holes(holes: list[Hole], pose1_side: str = "left") -> list[Hole]:
 
 
 def robot_values(hole: Hole, config: VisionConfig) -> dict[str, float | int]:
-    """x_mm/y_mm and the INT values the PLC would receive; empty until calibrated."""
-    if not config.calibration.calibrated:
+    """The arm move x_mm/y_mm and the INT values the PLC would receive.
+
+    Empty until calibration and robot.tool_offset_mm are set; without
+    x_plc/y_plc when the move does not fit the PLC INT range.
+    """
+    if not config.calibration.calibrated or config.robot.tool_offset_mm is None:
         return {}
-    x_mm, y_mm = config.calibration.pixel_to_mm(hole.x, hole.y)
+    x_mm, y_mm = config.arm_move_mm(hole.x, hole.y)
+    values = {"x_mm": round(x_mm, 4), "y_mm": round(y_mm, 4)}
     unit_mm = config.plc.position_unit_mm
-    return {
-        "x_mm": round(x_mm, 4),
-        "y_mm": round(y_mm, 4),
-        "x_plc": to_plc_int(x_mm, unit_mm),
-        "y_plc": to_plc_int(y_mm, unit_mm),
-    }
+    try:
+        return values | {"x_plc": to_plc_int(x_mm, unit_mm), "y_plc": to_plc_int(y_mm, unit_mm)}
+    except ValueError:
+        return values
 
 
 def annotate(image: np.ndarray, holes: list[Hole]) -> np.ndarray:
@@ -542,7 +545,6 @@ def main() -> int:
             # Numbered 1, 2 in the order they go to Pose[0], Pose[1].
             holes = order_holes(detect_holes(image, config.detector), config.plc.pose1_side)
             elapsed = (time.perf_counter() - start) * 1000
-            # Raises ValueError when a value exceeds the PLC INT range.
             entries = [asdict(hole) | robot_values(hole, config) for hole in holes]
             write_image(
                 args.output / f"{path.stem}_detected.png", annotate(image, holes)
@@ -563,10 +565,11 @@ def main() -> int:
                     f" coverage={entry['edge_coverage']:.3f}"
                     f" residual={entry['fit_residual_px']:.2f}"
                 )
-                if "x_plc" in entry:
+                if "x_mm" in entry:
+                    line += f" arm move mm=({entry['x_mm']:.4f}, {entry['y_mm']:.4f})"
                     line += (
-                        f" mm=({entry['x_mm']:.4f}, {entry['y_mm']:.4f})"
                         f" plc=({entry['x_plc']}, {entry['y_plc']})"
+                        if "x_plc" in entry else " plc=(outside the INT range)"
                     )
                 print(line)
         except (DetectionError, ValueError, OSError) as exc:
@@ -577,9 +580,12 @@ def main() -> int:
             {
                 "coordinate_system": "original pixels; origin top-left; x right; y down",
                 "robot_values": (
-                    "x_mm/y_mm = (pixel - origin_px) * mm_per_pixel; "
+                    "x_mm/y_mm = arm move from the picture pose to the hole along the "
+                    "robot axes of image x, y: (pixel - origin_px) * mm_per_pixel * axis "
+                    "sign + robot.tool_offset_mm; "
                     "x_plc/y_plc = mm / plc.position_unit_mm, rounded half away "
-                    "from zero; omitted until calibration is set"
+                    "from zero, omitted outside the PLC INT range; all omitted until "
+                    "calibration and robot.tool_offset_mm are set"
                 ),
                 "target_boundary": (
                     "black parts: granular_ring_outer_edge (outer edge of the "

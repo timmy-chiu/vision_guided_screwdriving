@@ -315,7 +315,7 @@ svg text.th{font:italic 17px "Cambria Math","Times New Roman",serif;fill:var(--g
 <div>
 <p>「孔離示教位置多遠」取決於零件在治具裡每次差多少。零件每次只偏 ±0.5 mm 以內的話，就算差 1° 也幾乎沒影響。</p>
 <p><b class="k">方向相反一定要處理</b>，否則誤差是兩倍的偏移量。</p>
-<p class="note">目前回寫 PLC 只套比例（<code>mm_per_pixel_x/y</code>），沿用影像軸向，不會依量到的角度旋轉或鏡像。角度明顯時，要在 PLC 端補，或在程式加入旋轉。</p>
+<p class="note">目前回寫 PLC 的是手臂要移動的差值：套用比例、軸向正負號（<code>robot.image_x/y_axis</code>）和 <code>robot.tool_offset_mm</code>，不會依量到的角度旋轉。角度明顯時，要在程式加入旋轉。</p>
 </div>
 </div>
 </div></section>
@@ -360,7 +360,7 @@ svg text.th{font:italic 17px "Cambria Math","Times New Roman",serif;fill:var(--g
 <div class="eq"><var>T</var> = <var>T0</var> + <var>J</var>·(<var>p0</var> − <var>p</var>)　<span class="c">每次都在 S0 拍照</span><br><var>T</var> = <var>T0</var> + (<var>S</var> − <var>S0</var>) + <var>J</var>·(<var>p0</var> − <var>p</var>)　<span class="c">拍照位置 S 不同時</span></div>
 <ul>
 <li>兩個孔都用同一組 T0、p0、J，因為遠心鏡頭在整個視野內都符合仿射關係。</li>
-<li>送給 PLC 的應該是<b>手臂座標系下的偏移</b> ΔX、ΔY = J·(p0 − p)，由 PLC 計算 T0 + Δ。偏移只有幾 mm，現有 INT 的 ±32.767 mm 範圍就夠用。</li>
+<li>送給 PLC 的應該是<b>手臂座標系下的偏移</b> ΔX、ΔY = J·(p0 − p)，由 PLC 計算 T0 + Δ。這種偏移只有幾 mm，INT 以 0.001 mm 為單位的 ±32.767 mm 範圍就夠用。（目前程式送的是從拍照位置算起的差值，包含相機到起子約 78 mm 的距離，所以單位改為 0.01 mm，見 README「<code>plc</code>：回寫單位」。）</li>
 <li>示教不準的話，步驟 4 的打點誤差會每次往同一個方向偏同樣的量，直接拿那個量修正 T0 即可。</li>
 </ul>
 </div>
@@ -512,7 +512,7 @@ same robot reading, taken again (repeatability seen by the camera):
 <section id="limits" class="band"><div class="wrap">
 <h2>現況限制</h2>
 <ul>
-<li>回寫 PLC 的座標只套比例，沿用影像軸向；<b>沒有依量到的角度旋轉或鏡像</b>，也沒有算 T = T0 + J·(p0 − p)。</li>
+<li>回寫 PLC 的是從拍照位置算起的手臂移動差值（比例、軸向正負號、<code>robot.tool_offset_mm</code>）；<b>沒有依量到的角度旋轉</b>，也沒有用示教點算 T = T0 + J·(p0 − p)。</li>
 <li>靶心與墨水的偵測只用模擬圖驗證過，<b>還沒用實拍的墨水印子試過</b>；門檻在 <code>configs/config.json</code> 的 <code>target</code>。</li>
 <li>讀手臂座標的功能只在模擬環境測過，<b>還沒接真的控制器</b>；而且假設手臂是 ABB（與舊專案相同）。第一次上線時先跑 <code>python robot_pose.py</code>，和教導器比對。</li>
 </ul>

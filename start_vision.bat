@@ -1,11 +1,11 @@
 @echo off
 rem Starts the vision program and restarts it whenever it exits or crashes.
-rem Switch to the production flow later by changing ENTRY below.
+rem ENTRY: production vision_runner.py, testing flow_test_runner.py
 setlocal
 title Vision Guided Screwdriving
 cd /d "%~dp0"
 
-set "ENTRY=flow_test_runner.py"
+set "ENTRY=vision_runner.py"
 set "RESTART_DELAY_S=10"
 
 set "PYTHON=python"
